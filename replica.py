@@ -16,6 +16,137 @@ MAX_TEXT_BYTES = 128
 MAX_VALUE_BYTES = 256 * 1024
 TICK_LIMIT = 2 ** 63
 
+RELEASE_CHECK_LIMIT = 16
+RELEASE_WRITE_LIMIT = 16
+RELEASE_NODE_LIMIT = 128
+RELEASE_KEY_LIMIT = 512
+RELEASE_BATCH_LIMIT = 128
+RELEASE_READ_LIMIT = 16
+_RELEASE_MAGIC = b'RL\x01'
+
+
+@dataclass(frozen=True)
+class Release:
+    tick: int
+    node: str
+    checks: tuple
+    writes: tuple
+
+    @property
+    def revision(self):
+        return self.tick, self.node
+
+
+class _PayloadReader:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def take(self, size):
+        end = self.pos + size
+        if end > len(self.data):
+            raise ValueError('truncated release payload')
+        chunk = self.data[self.pos:end]
+        self.pos = end
+        return chunk
+
+    def u16(self):
+        return int.from_bytes(self.take(2), 'big')
+
+    def u32(self):
+        return int.from_bytes(self.take(4), 'big')
+
+    def u64(self):
+        return int.from_bytes(self.take(8), 'big')
+
+
+def _encode_release(rel):
+    """Canonical wire/storage encoding of one release candidate."""
+    parts = [_RELEASE_MAGIC, len(rel.checks).to_bytes(2, 'big')]
+    for key, expected in rel.checks:
+        key_bytes = key.encode('utf-8')
+        parts.append(len(key_bytes).to_bytes(2, 'big'))
+        parts.append(key_bytes)
+        if expected is None:
+            parts.append(b'\x00')
+        else:
+            tick, node = expected
+            node_bytes = node.encode('utf-8')
+            parts.append(b'\x01')
+            parts.append(tick.to_bytes(8, 'big'))
+            parts.append(len(node_bytes).to_bytes(2, 'big'))
+            parts.append(node_bytes)
+    parts.append(len(rel.writes).to_bytes(2, 'big'))
+    for key, value in rel.writes:
+        key_bytes = key.encode('utf-8')
+        parts.append(len(key_bytes).to_bytes(2, 'big'))
+        parts.append(key_bytes)
+        if value is None:
+            parts.append(b'\x00')
+        else:
+            parts.append(b'\x01')
+            parts.append(len(value).to_bytes(4, 'big'))
+            parts.append(value)
+    return b''.join(parts)
+
+
+def _decode_release(payload, members):
+    """Decode a payload and fully re-validate it.  Raises ValueError on malformed data."""
+    if not isinstance(payload, (bytes, bytearray)):
+        raise ValueError('release payload must be bytes')
+    reader = _PayloadReader(bytes(payload))
+    if reader.take(len(_RELEASE_MAGIC)) != _RELEASE_MAGIC:
+        raise ValueError('bad release payload magic')
+    checks = []
+    check_count = reader.u16()
+    if check_count > RELEASE_CHECK_LIMIT:
+        raise ValueError('too many release checks')
+    previous = None
+    for _ in range(check_count):
+        key = reader.take(reader.u16()).decode('utf-8')
+        Replica._check_release_key(key)
+        if previous is not None and key <= previous:
+            raise ValueError('release checks must be sorted by unique key')
+        previous = key
+        flag = reader.take(1)
+        if flag == b'\x00':
+            expected = None
+        elif flag == b'\x01':
+            tick = reader.u64()
+            if not 0 < tick < TICK_LIMIT:
+                raise ValueError('invalid release tick')
+            node = reader.take(reader.u16()).decode('utf-8')
+            Replica._check_name(node)
+            if node not in members:
+                raise ValueError('release revision node is not a member')
+            expected = (tick, node)
+        else:
+            raise ValueError('bad release check flag')
+        checks.append((key, expected))
+    writes = []
+    write_count = reader.u16()
+    if not 1 <= write_count <= RELEASE_WRITE_LIMIT:
+        raise ValueError('release must carry between one and sixteen writes')
+    previous = None
+    for _ in range(write_count):
+        key = reader.take(reader.u16()).decode('utf-8')
+        Replica._check_release_key(key)
+        if previous is not None and key <= previous:
+            raise ValueError('release writes must be sorted by unique key')
+        previous = key
+        flag = reader.take(1)
+        if flag == b'\x00':
+            value = None
+        elif flag == b'\x01':
+            value = reader.take(reader.u32())
+            if len(value) > MAX_VALUE_BYTES:
+                raise ValueError('release value is too large')
+        else:
+            raise ValueError('bad release write flag')
+        writes.append((key, value))
+    if reader.pos != len(payload):
+        raise ValueError('trailing bytes in release payload')
+    return Release(0, '', tuple(checks), tuple(writes))
+
 
 @dataclass(frozen=True)
 class Record:
@@ -104,6 +235,7 @@ class Replica:
                 if db.execute('SELECT node FROM replica').fetchone() != (self.node,):
                     raise ValueError('node identity differs from existing database')
                 self._epoch = row[2]
+                self._create_release_tables(db)
                 self._ensure_wal(db)
                 return
 
@@ -126,6 +258,7 @@ class Replica:
                                'standby_node TEXT NOT NULL, epoch INTEGER NOT NULL)')
                     db.execute('INSERT INTO managed VALUES (1,?,?,1)', self._members)
                     self._epoch = 1
+                    self._create_release_tables(db)
                 db.execute('COMMIT')
             except BaseException:
                 db.execute('ROLLBACK')
@@ -148,6 +281,82 @@ class Replica:
         mode = db.execute('PRAGMA journal_mode').fetchone()[0]
         if str(mode).lower() != 'wal':
             db.execute('PRAGMA journal_mode=WAL')
+
+    def _create_release_tables(self, db):
+        db.execute('CREATE TABLE IF NOT EXISTS release_clock '
+                   '(id INTEGER PRIMARY KEY CHECK(id=1), tick INTEGER NOT NULL)')
+        db.execute('INSERT OR IGNORE INTO release_clock VALUES (1,0)')
+        # Payloads live exactly once in release_candidates.  Staging membership
+        # is tracked in the tiny release_staging table, so making a whole batch
+        # visible only rewrites small pages and never the large payload pages.
+        db.execute('CREATE TABLE IF NOT EXISTS release_candidates '
+                   '(tick INTEGER NOT NULL, node TEXT NOT NULL, payload BLOB NOT NULL, '
+                   'status TEXT NOT NULL CHECK(status IN (\'applied\',\'blocked\')), '
+                   'PRIMARY KEY (tick, node))')
+        db.execute('CREATE TABLE IF NOT EXISTS release_staging '
+                   '(tick INTEGER NOT NULL, node TEXT NOT NULL, PRIMARY KEY (tick, node))')
+        db.execute('CREATE TABLE IF NOT EXISTS release_current '
+                   '(key TEXT PRIMARY KEY, tick INTEGER NOT NULL, node TEXT NOT NULL)')
+
+    @staticmethod
+    def _check_release_key(key):
+        if not isinstance(key, str) or not key:
+            raise ValueError('expected nonempty string')
+        if len(key.encode('utf-8')) > MAX_TEXT_BYTES:
+            raise ValueError('release key is too long')
+
+    @classmethod
+    def _check_revision(cls, revision, members):
+        if not isinstance(revision, tuple) or len(revision) != 2:
+            raise ValueError('expected a (tick, node) revision')
+        tick, node = revision
+        if type(tick) is not int or not 0 < tick < TICK_LIMIT:
+            raise ValueError('invalid release tick')
+        cls._check_name(node)
+        if node not in members:
+            raise ValueError('revision node is not a member')
+
+    def _validate_release_shape(self, checks, writes, *, remote=False, stamp=None):
+        if not isinstance(checks, tuple):
+            raise ValueError('release checks must be a tuple')
+        if not isinstance(writes, tuple):
+            raise ValueError('release writes must be a tuple')
+        if len(checks) > RELEASE_CHECK_LIMIT:
+            raise ValueError('too many release checks')
+        if not 1 <= len(writes) <= RELEASE_WRITE_LIMIT:
+            raise ValueError('release must carry between one and sixteen writes')
+        previous = None
+        for item in checks:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError('each release check must be (key, expected_revision)')
+            key, expected = item
+            self._check_release_key(key)
+            if previous is not None and key <= previous:
+                raise ValueError('release checks must be sorted by unique key')
+            previous = key
+            if expected is not None:
+                self._check_revision(expected, self._members)
+        previous = None
+        for item in writes:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError('each release write must be (key, value)')
+            key, value = item
+            self._check_release_key(key)
+            if previous is not None and key <= previous:
+                raise ValueError('release writes must be sorted by unique key')
+            previous = key
+            if value is not None:
+                if not isinstance(value, bytes) or len(value) > MAX_VALUE_BYTES:
+                    raise ValueError('release value must be bytes no larger than 256 KiB')
+        if stamp is not None:
+            tick, node = stamp
+            if type(tick) is not int or not 0 < tick < TICK_LIMIT:
+                raise ValueError('invalid release tick')
+            if remote:
+                if node != self._peer:
+                    raise ReplicationRejected('wrong_peer')
+            elif node not in self._members:
+                raise ValueError('release node is not a member')
 
     @staticmethod
     def _text(item):
@@ -438,3 +647,314 @@ class Replica:
             db.execute('UPDATE managed SET epoch=? WHERE id=1', (header.epoch,))
             self._epoch = header.epoch
         return header.epoch
+
+    # -------------------------------------------------------------- releases
+
+    def _release_lock_path(self):
+        return f'{self.path}.releases'
+
+    def _acquire_release_lock(self):
+        fd = os.open(self._release_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                raise ReplicationRejected('invalid_release')
+        return fd
+
+    @staticmethod
+    def _release_payload_keys(payload):
+        """Stream the keys referenced by one payload without keeping its values."""
+        reader = _PayloadReader(payload)
+        reader.take(len(_RELEASE_MAGIC))
+        check_count = reader.u16()
+        if check_count > RELEASE_CHECK_LIMIT:
+            raise ValueError('too many release checks')
+        keys = set()
+        for _ in range(check_count):
+            key = reader.take(reader.u16()).decode('utf-8')
+            keys.add(key)
+            flag = reader.take(1)
+            if flag == b'\x00':
+                continue
+            if flag != b'\x01':
+                raise ValueError('bad release check flag')
+            reader.u64()
+            reader.take(reader.u16())
+        write_count = reader.u16()
+        if not 1 <= write_count <= RELEASE_WRITE_LIMIT:
+            raise ValueError('release must carry between one and sixteen writes')
+        for _ in range(write_count):
+            key = reader.take(reader.u16()).decode('utf-8')
+            keys.add(key)
+            flag = reader.take(1)
+            if flag == b'\x01':
+                reader.take(reader.u32())
+            elif flag != b'\x00':
+                raise ValueError('bad release write flag')
+        if reader.pos != len(payload):
+            raise ValueError('trailing bytes in release payload')
+        return keys
+
+    def _reevaluate_releases(self, db):
+        """Replay every visible candidate from an empty configuration.
+
+        The replay streams one payload at a time, so a process that fits one
+        release (at most ~4 MiB of values) can judge arbitrarily large stores.
+        Rows listed in release_staging belong to an uncommitted batch and stay
+        invisible to every other connection.
+        """
+        cursor = db.execute(
+            'SELECT c.tick,c.node,c.payload FROM release_candidates AS c '
+            'WHERE NOT EXISTS (SELECT 1 FROM release_staging AS s '
+            'WHERE s.tick=c.tick AND s.node=c.node) '
+            'ORDER BY c.tick,c.node')
+        current = {}
+        results = []
+        while True:
+            row = cursor.fetchone()
+            if row is None:
+                break
+            tick, node, payload = row
+            rel = _decode_release(payload, self._members)
+            applied = True
+            for key, expected in rel.checks:
+                if current.get(key) != expected:
+                    applied = False
+                    break
+            if applied:
+                for key, _value in rel.writes:
+                    current[key] = (tick, node)
+            results.append((tick, node, 'applied' if applied else 'blocked'))
+        cursor.close()
+        db.execute('DELETE FROM release_current')
+        db.executemany('INSERT INTO release_current(key,tick,node) VALUES (?,?,?)',
+                       tuple((key, stamp[0], stamp[1]) for key, stamp in current.items()))
+        db.executemany('UPDATE release_candidates SET status=? WHERE tick=? AND node=?',
+                       tuple((status, tick, node) for tick, node, status in results))
+
+    def _release_value_at(self, db, key, tick, node):
+        """Extract one key's value from the winning candidate's stored payload."""
+        row = db.execute('SELECT payload FROM release_candidates WHERE tick=? AND node=?',
+                         (tick, node)).fetchone()
+        if row is None:
+            return None
+        rel = _decode_release(row[0], self._members)
+        for write_key, value in rel.writes:
+            if write_key == key:
+                return value
+        return None
+
+    def _release_key_space(self, db):
+        """Stream every payload once and collect the distinct referenced keys."""
+        key_space = set()
+        cursor = db.execute('SELECT payload FROM release_candidates')
+        while True:
+            row = cursor.fetchone()
+            if row is None:
+                break
+            key_space |= self._release_payload_keys(row[0])
+        cursor.close()
+        return key_space
+
+    def publish_release(self, checks, writes):
+        self._require_managed()
+        self._validate_release_shape(checks, writes)
+        with self._connect(write=True) as db:
+            if db.execute(
+                    'SELECT COUNT(*) FROM release_candidates AS c WHERE c.node=? AND NOT EXISTS '
+                    '(SELECT 1 FROM release_staging AS s WHERE s.tick=c.tick AND s.node=c.node)',
+                    (self.node,)).fetchone()[0] >= RELEASE_NODE_LIMIT:
+                raise ValueError('release candidate limit exceeded')
+            keys = set(key for key, _ in checks) | set(key for key, _ in writes)
+            if len(keys) > RELEASE_KEY_LIMIT:
+                raise ValueError('release key limit exceeded')
+            # The new candidate may introduce keys only seen by blocked or
+            # staged candidates, so the global limit is checked against the
+            # whole candidate set plus this publish's keys.
+            if len(self._release_key_space(db) | keys) > RELEASE_KEY_LIMIT:
+                raise ValueError('release key limit exceeded')
+            tick = db.execute('SELECT tick FROM release_clock WHERE id=1').fetchone()[0] + 1
+            if tick >= TICK_LIMIT:
+                raise ValueError('release clock exhausted')
+            for key, expected in checks:
+                row = db.execute('SELECT tick,node FROM release_current WHERE key=?',
+                                 (key,)).fetchone()
+                current = None if row is None else (row[0], row[1])
+                if current != expected:
+                    raise ReplicationRejected('unsatisfied_release')
+            rel = Release(tick, self.node, checks, writes)
+            payload = _encode_release(rel)
+            db.execute('UPDATE release_clock SET tick=? WHERE id=1', (tick,))
+            db.execute('INSERT INTO release_candidates(tick,node,payload,status) '
+                       'VALUES (?,?,?,\'applied\')', (tick, self.node, payload))
+            self._reevaluate_releases(db)
+            return rel
+
+    def iter_releases(self):
+        self._require_managed()
+        return self._iter_releases()
+
+    def _iter_releases(self):
+        with self._connect() as db:
+            cursor = db.execute(
+                'SELECT c.tick,c.node,c.payload FROM release_candidates AS c '
+                'WHERE c.node=? AND NOT EXISTS (SELECT 1 FROM release_staging AS s '
+                'WHERE s.tick=c.tick AND s.node=c.node) ORDER BY c.tick,c.node',
+                (self.node,))
+            while True:
+                row = cursor.fetchone()
+                if row is None:
+                    break
+                rel = _decode_release(row[2], self._members)
+                yield Release(row[0], row[1], rel.checks, rel.writes)
+            cursor.close()
+
+    def merge_releases(self, source, releases):
+        self._require_managed()
+        if not isinstance(source, str):
+            raise ReplicationRejected('wrong_peer')
+        if source not in self._members or source == self.node:
+            raise ReplicationRejected('wrong_peer')
+        if not hasattr(releases, '__next__'):
+            raise ReplicationRejected('invalid_release')
+        lock_fd = self._acquire_release_lock()
+        staged = []
+        consumed = 0
+        try:
+            try:
+                # Drop leftovers of a batch whose process died before cleanup.
+                # Staged rows are exactly those still listed in release_staging;
+                # release_current only ever references visible candidates, so it
+                # stays consistent after the orphaned rows disappear.
+                with self._connect(write=True) as db:
+                    db.execute(
+                        'DELETE FROM release_candidates WHERE status=\'blocked\' '
+                        'AND (tick,node) IN (SELECT tick,node FROM release_staging)')
+                    db.execute('DELETE FROM release_staging')
+                for item in releases:
+                    consumed += 1
+                    if consumed > RELEASE_BATCH_LIMIT:
+                        raise ReplicationRejected('invalid_release')
+                    if not isinstance(item, Release):
+                        raise ReplicationRejected('invalid_release')
+                    tick, node = item.tick, item.node
+                    # Identity takes precedence: a record whose node is a valid
+                    # name but not the claimed source is a wrong_peer rejection.
+                    if isinstance(node, str) and node != self._peer:
+                        raise ReplicationRejected('wrong_peer')
+                    try:
+                        self._validate_release_shape(item.checks, item.writes,
+                                                     remote=True, stamp=(tick, node))
+                        payload = _encode_release(item)
+                    except ReplicationRejected:
+                        raise
+                    except ValueError:
+                        raise ReplicationRejected('invalid_release')
+                    with self._connect(write=True) as db:
+                        row = db.execute(
+                            'SELECT payload FROM release_candidates WHERE tick=? AND node=?',
+                            (tick, node)).fetchone()
+                        if row is not None:
+                            if row[0] != payload:
+                                raise ConflictingStamp((tick, node))
+                            continue
+                        per_node = db.execute(
+                            'SELECT COUNT(*) FROM release_candidates WHERE node=?',
+                            (node,)).fetchone()[0]
+                        if per_node >= RELEASE_NODE_LIMIT:
+                            raise ReplicationRejected('invalid_release')
+                        try:
+                            keys = self._release_payload_keys(payload)
+                        except ValueError:
+                            raise ReplicationRejected('invalid_release')
+                        # Cheap early guard; the authoritative global check runs
+                        # at commit time against the full candidate set.
+                        known = {r[0] for r in
+                                 db.execute('SELECT DISTINCT key FROM release_current')}
+                        if len(known | keys) > RELEASE_KEY_LIMIT:
+                            raise ReplicationRejected('invalid_release')
+                        db.execute(
+                            'INSERT INTO release_candidates(tick,node,payload,status) '
+                            'VALUES (?,?,?,\'blocked\')', (tick, node, payload))
+                        db.execute('INSERT INTO release_staging(tick,node) VALUES (?,?)',
+                                   (tick, node))
+                        staged.append((tick, node))
+                with self._connect(write=True) as db:
+                    visible_counts = dict(db.execute(
+                        'SELECT c.node,COUNT(*) FROM release_candidates AS c '
+                        'WHERE NOT EXISTS (SELECT 1 FROM release_staging AS s '
+                        'WHERE s.tick=c.tick AND s.node=c.node) GROUP BY c.node'))
+                    new_counts = dict(db.execute(
+                        'SELECT node,COUNT(*) FROM release_staging s '
+                        'JOIN release_candidates c USING(tick,node) GROUP BY node'))
+                    for node, count in new_counts.items():
+                        if visible_counts.get(node, 0) + count > RELEASE_NODE_LIMIT:
+                            raise ReplicationRejected('invalid_release')
+                    key_space = self._release_key_space(db)
+                    if len(key_space) > RELEASE_KEY_LIMIT:
+                        raise ReplicationRejected('invalid_release')
+                    db.execute('DELETE FROM release_staging')
+                    # Observed remote clocks advance the local release clock, so a
+                    # later local publish ticks one above every committed release.
+                    max_tick = db.execute(
+                        'SELECT MAX(tick) FROM release_candidates').fetchone()[0]
+                    if max_tick is not None:
+                        db.execute('UPDATE release_clock SET tick=? WHERE id=1 AND tick<?',
+                                   (max_tick, max_tick))
+                    self._reevaluate_releases(db)
+                    added = len(staged)
+            except BaseException:
+                if staged:
+                    try:
+                        with self._connect(write=True) as db:
+                            db.executemany(
+                                'DELETE FROM release_staging WHERE tick=? AND node=?', staged)
+                            db.executemany(
+                                'DELETE FROM release_candidates WHERE tick=? AND node=? '
+                                'AND status=\'blocked\'', staged)
+                    except sqlite3.Error:
+                        pass
+                raise
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(lock_fd)
+        return added
+
+    def read_release(self, keys):
+        self._require_managed()
+        if not isinstance(keys, tuple) or len(keys) > RELEASE_READ_LIMIT:
+            raise ValueError('read_release accepts up to sixteen keys in a tuple')
+        unique = set()
+        for key in keys:
+            self._check_release_key(key)
+            if key in unique:
+                raise ValueError('read_release keys must be unique')
+            unique.add(key)
+        result = {}
+        with self._connect() as db:
+            for key in keys:
+                row = db.execute('SELECT tick,node FROM release_current WHERE key=?',
+                                 (key,)).fetchone()
+                if row is None:
+                    result[key] = (None, None)
+                else:
+                    result[key] = ((row[0], row[1]),
+                                   self._release_value_at(db, key, row[0], row[1]))
+        return result
+
+    def release_status(self, revision):
+        self._require_managed()
+        self._check_revision(revision, self._members)
+        tick, node = revision
+        with self._connect() as db:
+            row = db.execute(
+                'SELECT c.status FROM release_candidates AS c WHERE c.tick=? AND c.node=? '
+                'AND NOT EXISTS (SELECT 1 FROM release_staging AS s '
+                'WHERE s.tick=c.tick AND s.node=c.node)', (tick, node)).fetchone()
+        return None if row is None else row[0]
