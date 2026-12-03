@@ -1,3 +1,5 @@
+import hashlib
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -149,6 +151,102 @@ def repair(root):
     return tick, changed
 
 
+def runtime_config(root):
+    """Runtime manifest: bodies missing first, activation and a live switch."""
+    path = root / 'runtime.db'
+    db = Replica(path, 'primary', members=MEMBERS)
+
+    def manifest(spec):
+        # spec maps an application read name to (ordinary key, body bytes).
+        return json.dumps(
+            {name: [key, len(body), hashlib.sha256(body).hexdigest()]
+             for name, (key, body) in spec.items()},
+            separators=(',', ':')).encode()
+
+    a_renderer, a_route = b'renderer-A', b''
+    a_manifest = manifest({
+        'renderer': ('cfg.renderer', a_renderer),
+        'route': ('cfg.route', a_route)})
+    rel_a = db.publish_release((), (('runtime.manifest', a_manifest),))
+
+    # The manifest release can win before the ordinary-key bodies arrive.
+    try:
+        db.activate_runtime()
+    except ReplicationRejected as exc:
+        assert exc.reason == 'runtime_not_ready'
+    else:
+        raise AssertionError('runtime_not_ready expected')
+    with db.open_runtime() as (revision, read):
+        assert revision is None and read('renderer') is None
+
+    # Fill the referenced ordinary keys (empty bytes is a live body) and
+    # activate the complete A version.
+    db.put('cfg.renderer', a_renderer)
+    db.put('cfg.route', a_route)
+    assert db.activate_runtime() == (rel_a.revision, True)
+
+    # One application view stays pinned to A across the later switch.
+    old_cm = db.open_runtime()
+    old_revision, old_read = old_cm.__enter__()
+    assert old_revision == rel_a.revision
+    assert old_read('route') == b''
+
+    # B arrives: renderer has the same length but different bytes, and the
+    # route ordinary key is deleted.  Admission refuses B; A stays servable.
+    b_renderer, b_route = b'renderer-B', b'/api/v2'
+    b_manifest = manifest({
+        'renderer': ('cfg.renderer', b_renderer),
+        'route': ('cfg.route', b_route)})
+    rel_b = db.publish_release((), (('runtime.manifest', b_manifest),))
+    db.delete('cfg.route')
+    try:
+        db.activate_runtime()
+    except ReplicationRejected as exc:
+        assert exc.reason == 'runtime_not_ready'
+    else:
+        raise AssertionError('runtime_not_ready expected')
+    with db.open_runtime() as (revision, read):
+        assert revision == rel_a.revision
+        assert read('renderer') == a_renderer
+
+    # Align B's bodies, then let a hand-off callback mutate one ordinary key
+    # through another instance.  The final switch detects the drift and keeps A.
+    db.put('cfg.renderer', b_renderer)
+    db.put('cfg.route', b_route)
+
+    def before_switch():
+        other = Replica(path, 'primary', members=MEMBERS)
+        other.put('cfg.renderer', b'renderer-X')
+        assert old_read('renderer') == a_renderer   # the old view is complete
+
+    try:
+        db.activate_runtime(before_switch=before_switch)
+    except ReplicationRejected as exc:
+        assert exc.reason == 'runtime_changed'
+    else:
+        raise AssertionError('runtime_changed expected')
+    with db.open_runtime() as (revision, read):
+        assert revision == rel_a.revision
+        assert read('renderer') == a_renderer
+
+    # Bodies restored: B switches in.  The context opened before the switch
+    # still reads A; a freshly opened context reads complete B.
+    db.put('cfg.renderer', b_renderer)
+    assert db.activate_runtime() == (rel_b.revision, True)
+    assert old_read('renderer') == a_renderer
+    assert old_read('route') == b''
+    old_cm.__exit__(None, None, None)
+    with db.open_runtime() as (revision, read):
+        assert revision == rel_b.revision
+        assert read('renderer') == b_renderer
+        assert read('route') == b_route
+
+    # Rewriting B's keys with identical bytes gives a no-op repeat activation.
+    db.put('cfg.renderer', b_renderer)
+    assert db.activate_runtime() == (rel_b.revision, False)
+    return rel_a.revision, rel_b.revision
+
+
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         assert exercise(Path(tmp)) == (2, 3, b'new')
@@ -161,3 +259,7 @@ if __name__ == '__main__':
         assert repair(Path(tmp)) == (4, 3)
         print('repair=4/3 fetched=route then=5/1 local_kept=kept '
               'interrupted=nothing-imported retried=extra')
+    with TemporaryDirectory() as tmp:
+        assert runtime_config(Path(tmp)) == ((1, 'primary'), (2, 'primary'))
+        print('runtime=missing->not_ready filled->A callback=runtime_changed '
+              'keeps=A switched=B old_view=A new_view=B repeat=False')

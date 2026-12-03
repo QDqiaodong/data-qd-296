@@ -1,5 +1,6 @@
 """Durable last-writer-wins replication with explicit deletion records."""
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -25,6 +26,10 @@ RELEASE_KEY_LIMIT = 512
 RELEASE_BATCH_LIMIT = 128
 RELEASE_READ_LIMIT = 16
 _RELEASE_MAGIC = b'RL\x01'
+
+RUNTIME_MANIFEST_KEY = 'runtime.manifest'
+MAX_RUNTIME_ENTRIES = 512
+_RUNTIME_HEX = frozenset('0123456789abcdef')
 
 
 @dataclass(frozen=True)
@@ -195,6 +200,23 @@ class RebuildHeader:
     tick: int
 
 
+@dataclass(frozen=True)
+class RuntimeEntry:
+    """One ``app read name -> ordinary key`` manifest member."""
+    name: str
+    key: str
+    size: int
+    digest: str
+
+
+@dataclass(frozen=True)
+class RuntimePlan:
+    """A fully admitted target manifest waiting for the switch."""
+    revision: tuple
+    manifest: bytes
+    entries: tuple
+
+
 class ConflictingStamp(ValueError):
     pass
 
@@ -320,6 +342,21 @@ class Replica:
                    '(tick INTEGER NOT NULL, node TEXT NOT NULL, PRIMARY KEY (tick, node))')
         db.execute('CREATE TABLE IF NOT EXISTS release_current '
                    '(key TEXT PRIMARY KEY, tick INTEGER NOT NULL, node TEXT NOT NULL)')
+        # Local runtime configuration.  The enabled revision points at one
+        # immutable manifest version; name mappings and content-addressed
+        # bodies live here and are never touched by ordinary-key reclaim,
+        # rebuild or release re-judgement.
+        db.execute('CREATE TABLE IF NOT EXISTS runtime_versions '
+                   '(tick INTEGER NOT NULL, node TEXT NOT NULL, manifest BLOB NOT NULL, '
+                   'PRIMARY KEY (tick, node))')
+        db.execute('CREATE TABLE IF NOT EXISTS runtime_entries '
+                   '(rev_tick INTEGER NOT NULL, rev_node TEXT NOT NULL, name TEXT NOT NULL, '
+                   'ordinary_key TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL, '
+                   'PRIMARY KEY (rev_tick, rev_node, name))')
+        db.execute('CREATE TABLE IF NOT EXISTS runtime_bodies '
+                   '(digest TEXT PRIMARY KEY, size INTEGER NOT NULL, value BLOB NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS runtime_current '
+                   '(id INTEGER PRIMARY KEY CHECK(id=1), tick INTEGER NOT NULL, node TEXT NOT NULL)')
 
     @staticmethod
     def _check_release_key(key):
@@ -1342,3 +1379,301 @@ class Replica:
                 'AND NOT EXISTS (SELECT 1 FROM release_staging AS s '
                 'WHERE s.tick=c.tick AND s.node=c.node)', (tick, node)).fetchone()
         return None if row is None else row[0]
+
+    # ------------------------------------------------------------- runtime API
+
+    def _runtime_lock_path(self):
+        return f'{self.path}.runtime'
+
+    def _acquire_runtime_lock(self):
+        fd = os.open(self._runtime_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                raise ValueError('a runtime activation is already in progress')
+        return fd
+
+    @staticmethod
+    def _release_runtime_lock(fd):
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+    @contextmanager
+    def _runtime_snapshot(self):
+        """One committed read view covering the manifest and ordinary keys."""
+        db = sqlite3.connect(self.path, timeout=2)
+        try:
+            db.isolation_level = None
+            # The admission walk streams one body at a time; keep the page
+            # cache small so a 72 MiB address-space process can admit 96 MiB.
+            db.execute('PRAGMA cache_size=-1024')
+            db.execute('BEGIN')
+            yield db
+        finally:
+            try:
+                if db.in_transaction:
+                    db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            db.close()
+
+    def _runtime_target(self, db):
+        """Current winning ``runtime.manifest`` as ``(revision, raw_bytes)``.
+
+        Returns ``None`` when the key has no winning revision at all; the
+        raw value is ``None`` when the winning release deleted the key.
+        """
+        row = db.execute('SELECT tick,node FROM release_current WHERE key=?',
+                         (RUNTIME_MANIFEST_KEY,)).fetchone()
+        if row is None:
+            return None
+        revision = (row[0], row[1])
+        value = self._release_value_at(db, RUNTIME_MANIFEST_KEY, row[0], row[1])
+        return revision, value
+
+    @staticmethod
+    def _parse_runtime_manifest(data):
+        """Parse and fully validate a runtime manifest.
+
+        Raises plain ``ValueError`` for every malformed document; callers map
+        that to ``ReplicationRejected('runtime_invalid_manifest')``.
+        """
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError('runtime manifest must be bytes')
+        try:
+            text = bytes(data).decode('utf-8')
+        except UnicodeDecodeError:
+            raise ValueError('runtime manifest is not valid UTF-8') from None
+
+        def unique_pairs(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError('duplicate runtime read name')
+                obj[key] = value
+            return obj
+
+        try:
+            manifest = json.loads(text, object_pairs_hook=unique_pairs)
+        except ValueError:
+            raise ValueError('runtime manifest must be a JSON object') from None
+        if not isinstance(manifest, dict):
+            raise ValueError('runtime manifest must be a JSON object')
+        if len(manifest) > MAX_RUNTIME_ENTRIES:
+            raise ValueError('too many runtime manifest entries')
+        entries = []
+        for name, spec in manifest.items():
+            Replica._check_name(name)
+            if not isinstance(spec, list) or len(spec) != 3:
+                raise ValueError('runtime manifest member must be [key,size,digest]')
+            key, size, digest = spec
+            Replica._check_release_key(key)
+            # ``type(...) is int`` deliberately rejects bool (bool is an int).
+            if type(size) is not int or size < 0 or size > MAX_VALUE_BYTES:
+                raise ValueError('runtime manifest byte size is out of range')
+            if not isinstance(digest, str) or len(digest) != 64:
+                raise ValueError('runtime manifest digest must be 64 hex chars')
+            if any(ch not in _RUNTIME_HEX for ch in digest):
+                raise ValueError('runtime manifest digest must be lowercase hex')
+            entries.append(RuntimeEntry(name, key, size, digest))
+        return tuple(entries)
+
+    @staticmethod
+    def _runtime_key_groups(entries):
+        """Group manifest entries by ordinary key, preserving first order."""
+        groups = {}
+        for entry in entries:
+            groups.setdefault(entry.key, []).append(entry)
+        return groups
+
+    def _runtime_verify_keys(self, db, entries, reason):
+        """Verify every referenced ordinary key against the declared descriptors.
+
+        Empty ``bytes`` is a live body.  Missing rows and ``NULL`` tombstones
+        fail, as do any length or SHA-256 mismatch.  Only descriptors are
+        compared, so a new stamp on identical bytes is irrelevant.
+        """
+        for key, specs in self._runtime_key_groups(entries).items():
+            row = db.execute('SELECT value FROM records WHERE key=?', (key,)).fetchone()
+            if row is None or row[0] is None:
+                raise ReplicationRejected(reason)
+            value = row[0]
+            size = len(value)
+            digest = hashlib.sha256(value).hexdigest()
+            for spec in specs:
+                if size != spec.size or digest != spec.digest:
+                    raise ReplicationRejected(reason)
+
+    def _runtime_prepare_bodies(self, plan):
+        """Stream every declared body into the content-addressed store.
+
+        Each ordinary key is re-verified against the admitted descriptors and
+        its body is committed independently (one small transaction per key), so
+        a 96 MiB configuration never rides in one large WAL transaction and a
+        retry after an interruption reuses the rows already stored instead of
+        leaving another copy of the same content.  A mismatch after the
+        hand-off callback is a ``runtime_changed`` drift.
+        """
+        db = sqlite3.connect(self.path, timeout=2)
+        try:
+            db.isolation_level = None
+            db.execute('PRAGMA cache_size=-1024')
+            for key, specs in self._runtime_key_groups(plan.entries).items():
+                row = db.execute(
+                    'SELECT value FROM records WHERE key=?', (key,)).fetchone()
+                if row is None or row[0] is None:
+                    raise ReplicationRejected('runtime_changed')
+                value = row[0]
+                size = len(value)
+                digest = hashlib.sha256(value).hexdigest()
+                for spec in specs:
+                    if size != spec.size or digest != spec.digest:
+                        raise ReplicationRejected('runtime_changed')
+                db.execute(
+                    'INSERT OR IGNORE INTO runtime_bodies(digest,size,value) '
+                    'VALUES (?,?,?)', (digest, size, value))
+        finally:
+            db.close()
+
+    def _runtime_persist_switch(self, db, plan):
+        """Final hand-off checks and the atomic pointer/version switch.
+
+        Runs inside the caller's small write transaction.  Body rows were
+        already streamed into ``runtime_bodies`` by
+        :meth:`_runtime_prepare_bodies`; here the winning revision and every
+        descriptor are re-checked in one view before the version mapping and
+        the current pointer become visible together.
+        """
+        target = self._runtime_target(db)
+        if target is None or target[0] != plan.revision:
+            raise ReplicationRejected('runtime_changed')
+        for key, specs in self._runtime_key_groups(plan.entries).items():
+            row = db.execute('SELECT value FROM records WHERE key=?', (key,)).fetchone()
+            if row is None or row[0] is None:
+                raise ReplicationRejected('runtime_changed')
+            value = row[0]
+            size = len(value)
+            digest = hashlib.sha256(value).hexdigest()
+            for spec in specs:
+                if size != spec.size or digest != spec.digest:
+                    raise ReplicationRejected('runtime_changed')
+        db.execute(
+            'INSERT INTO runtime_versions(tick,node,manifest) VALUES (?,?,?) '
+            'ON CONFLICT(tick,node) DO UPDATE SET manifest=excluded.manifest',
+            (plan.revision[0], plan.revision[1], plan.manifest))
+        db.execute('DELETE FROM runtime_entries WHERE rev_tick=? AND rev_node=?',
+                   plan.revision)
+        db.executemany(
+            'INSERT INTO runtime_entries(rev_tick,rev_node,name,ordinary_key,'
+            'size,digest) VALUES (?,?,?,?,?,?)',
+            [(plan.revision[0], plan.revision[1], entry.name, entry.key,
+              entry.size, entry.digest) for entry in plan.entries])
+        db.execute(
+            'INSERT INTO runtime_current(id,tick,node) VALUES (1,?,?) '
+            'ON CONFLICT(id) DO UPDATE SET tick=excluded.tick, '
+            'node=excluded.node', plan.revision)
+
+    def activate_runtime(self, *, before_switch=None):
+        """Admit the winning ``runtime.manifest`` and atomically switch to it.
+
+        Returns ``(revision, changed)``.  When the current winning manifest
+        revision is already the enabled revision this is a no-op returning
+        ``(revision, False)`` without re-checking ordinary keys.  Otherwise the
+        target and all referenced bodies are confirmed in one committed view,
+        ``before_switch`` is invoked once (with no arguments) at the hand-off
+        point, and the final switch re-validates the winning revision and all
+        body descriptors inside one transaction.  Any mismatch at the final
+        check raises ``ReplicationRejected('runtime_changed')`` and leaves the
+        previously enabled configuration untouched.  ``OSError`` from the
+        callback or body preparation propagates unchanged.
+        """
+        self._require_managed()
+        if before_switch is not None and not callable(before_switch):
+            raise TypeError('before_switch must be callable')
+        lock_fd = self._acquire_runtime_lock()
+        try:
+            with self._runtime_snapshot() as db:
+                target = self._runtime_target(db)
+                if target is None:
+                    raise ReplicationRejected('runtime_no_manifest')
+                revision, manifest = target
+                if manifest is None:
+                    # The winning release deleted runtime.manifest.
+                    raise ReplicationRejected('runtime_no_manifest')
+                active = db.execute(
+                    'SELECT tick,node FROM runtime_current WHERE id=1').fetchone()
+                if active is not None and (active[0], active[1]) == revision:
+                    return revision, False
+                try:
+                    entries = self._parse_runtime_manifest(manifest)
+                except ValueError:
+                    raise ReplicationRejected('runtime_invalid_manifest') from None
+                self._runtime_verify_keys(db, entries, 'runtime_not_ready')
+                plan = RuntimePlan(revision, manifest, entries)
+
+            # The admission snapshot is closed: independent instances may now
+            # write ordinary keys, publish releases and read runtime state.
+            if before_switch is not None:
+                before_switch()
+
+            # Stream and durably store the target bodies in small
+            # content-addressed steps, then perform the atomic metadata switch
+            # after one final revision/descriptor re-check.
+            self._runtime_prepare_bodies(plan)
+            with self._connect(write=True) as db:
+                self._runtime_persist_switch(db, plan)
+            return plan.revision, True
+        finally:
+            self._release_runtime_lock(lock_fd)
+
+    @contextmanager
+    def open_runtime(self):
+        """Open a pinned read view of the enabled runtime configuration.
+
+        Yields ``(revision, read)`` where ``revision`` is the enabled manifest
+        revision or ``None`` before the first successful activation.  The
+        revision and the name-to-body descriptors are fixed at entry; each
+        ``read(name)`` returns the committed body bytes (or ``None`` for a name
+        absent from this version).  The stored version is immutable, so later
+        ordinary-key writes/deletes, compact, rebuild and release re-judgement
+        cannot change a view already opened.
+        """
+        self._require_managed()
+        db = sqlite3.connect(self.path, timeout=2)
+        try:
+            db.isolation_level = None
+            db.execute('PRAGMA cache_size=-1024')
+            current = db.execute(
+                'SELECT tick,node FROM runtime_current WHERE id=1').fetchone()
+            if current is None:
+                revision = None
+                names = {}
+            else:
+                revision = (current[0], current[1])
+                names = {
+                    name: (ordinary_key, size, digest)
+                    for name, ordinary_key, size, digest in db.execute(
+                        'SELECT name,ordinary_key,size,digest FROM runtime_entries '
+                        'WHERE rev_tick=? AND rev_node=?', revision)
+                }
+
+            def read(name):
+                self._check_name(name)
+                spec = names.get(name)
+                if spec is None:
+                    return None
+                digest = spec[2]
+                row = db.execute(
+                    'SELECT value FROM runtime_bodies WHERE digest=?',
+                    (digest,)).fetchone()
+                return row[0] if row is not None else None
+
+            yield revision, read
+        finally:
+            db.close()

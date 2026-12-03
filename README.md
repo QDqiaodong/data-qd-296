@@ -160,6 +160,96 @@ except OSError:
 
 Only one repair may be in progress per database, and `compact`/`install_rebuild` are scheduled outside a repair. Repair is available on managed replicas only; an unmanaged database raises `ValueError`. Limits match the managed key space: at most 512 manifest entries (and thus at most 512 keys per `fetch` request), 1–128 UTF-8 bytes per node name or key, 256 KiB per value, and ticks below `2**63`. A manifest lists a source database whose live values can far exceed a 72 MiB address-space budget: only the manifest metadata is held at once, and requested bodies stream one at a time.
 
+## Runtime configuration activation
+
+A managed database can publish a `runtime.manifest` release through the ordinary `publish_release` path and then activate the complete configuration it describes. The winning revision of the release key `runtime.manifest` is the target revision; the release bytes themselves are stored and exchanged exactly like any other release value. The manifest body is a UTF-8 JSON object with at most 512 members:
+
+```json
+{
+  "renderer": ["cfg.renderer", 10, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
+  "route": ["cfg.route", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]
+}
+```
+
+Each member maps an **application read name** (1–128 UTF-8 bytes, unique) to `[ordinary_key, byte_count, lowercase_sha256_hex]`. The ordinary key has the same 1–128 byte name constraint; `byte_count` is a non-boolean integer from 0 to 256 KiB (so `true` is rejected); the digest is exactly 64 lowercase hex characters. Multiple read names may reference one ordinary key and identical content is stored once by `(length, digest)`. An empty object `{}` activates a configuration with no items.
+
+`activate_runtime(*, before_switch=None)` runs the admission in one committed local view of the winning manifest and the ordinary keys it references:
+
+- no winning `runtime.manifest` revision, or the winning release deleted the key → `ReplicationRejected('runtime_no_manifest')`;
+- the JSON or any member fails the shape rules above → `ReplicationRejected('runtime_invalid_manifest')`;
+- a referenced ordinary key is missing, is a tombstone, or its length/SHA-256 differs from the declaration → `ReplicationRejected('runtime_not_ready')`. Empty `bytes` is a valid body, and an already stored runtime body never substitutes for the current ordinary key.
+
+If the current winning revision is already the enabled revision, the call returns `(revision, False)` immediately and does not re-check the ordinary keys or invoke the callback. Otherwise the caller may pass `before_switch`: a zero-argument callback invoked exactly once after the target and all its bodies are first confirmed and before the switch. Independent instances may write ordinary keys, publish releases and open runtime reads inside it; an `OSError` raised by the callback (or by body preparation) propagates unchanged. The final switch runs in one transaction and re-checks that `runtime.manifest` is still the current winning revision and that every declared ordinary key still matches the original length and digest (new stamps on identical bytes are fine). A changed target revision or drifted body raises `ReplicationRejected('runtime_changed')` and leaves the previously enabled configuration untouched. Success returns `(newly_enabled_revision, True)`. Failures and process exits before the switch never change the runtime configuration and cannot undo committed writes made by independent instances; retrying the same configuration reuses content-addressed bodies instead of copying them again.
+
+`open_runtime()` is a context manager yielding `(revision, read)`:
+
+```python
+with db.open_runtime() as (revision, read):
+    body = read('renderer')      # bytes, or None when this version lacks the name
+```
+
+Before the first successful activation `revision` is `None` and every legal name reads `None`. `read(name)` validates the name with the manifest name constraint and raises `ValueError` for illegal names; an unknown-but-legal name returns `None`. The revision and the name-to-digest mapping are fixed when the context enters, so repeated reads are stable while other activations complete and other contexts see new versions. Enabled versions are stored as immutable local state (manifest mappings plus content-addressed bodies in the database) and remain fully readable after reopening. Later ordinary-key writes or deletes, `compact()`, `install_rebuild()`, repair and release re-judgement never alter an enabled configuration or an already opened view; those operations keep their own contracts. The entries point only at local state, and each database has its own runtime configuration. The two new entry points exist on managed replicas only; an unmanaged database raises `ValueError`.
+
+The activation streams and hashes one ordinary body at a time and copies bodies into the content-addressed store one at a time, so a process capped at 72 MiB virtual address space can enable and read item-by-item a legal configuration with at least 96 MiB of distinct bodies (384 × 256 KiB). For one activation the peak growth of the database directory (main database, WAL, runtime bodies and staging files) is at most the total bytes of target content absent from the previously enabled configuration, deduplicated by length and digest, plus 12 MiB; a new manifest that changes only a few bodies copies only those bodies. Callers schedule at most one activation and two open read contexts per database at a time and keep `compact`/`install_rebuild` outside activations.
+
+A minimal runnable example — the manifest's ordinary keys are missing first, the activation refuses, the bodies are filled, and the application keeps reading the complete old configuration while a later switch is prepared:
+
+```python
+import hashlib, json, tempfile
+from pathlib import Path
+from replica import Replica, ReplicationRejected
+
+def manifest(spec):
+    return json.dumps({name: [key, len(body), hashlib.sha256(body).hexdigest()]
+                       for name, (key, body) in spec.items()},
+                      separators=(',', ':')).encode()
+
+with tempfile.TemporaryDirectory() as tmp:
+    db = Replica(Path(tmp) / 'app.db', 'primary', members=('primary', 'standby'))
+    old_body, new_body = b'login-page-v1', b'login-page-v2'
+
+    # 1) The manifest is published before its ordinary-key bodies are synced.
+    rev_a = db.publish_release((), (('runtime.manifest', manifest({
+        'renderer': ('cfg.renderer', old_body),
+        'route': ('cfg.route', b'/api/v1')})),)).revision
+    try:
+        db.activate_runtime()
+    except ReplicationRejected as exc:
+        assert exc.reason == 'runtime_not_ready'
+
+    with db.open_runtime() as (revision, read):
+        assert revision is None and read('renderer') is None
+
+    # 2) The referenced ordinary keys arrive; A activates as one complete set.
+    db.put('cfg.renderer', old_body)
+    db.put('cfg.route', b'/api/v1')
+    assert db.activate_runtime() == (rev_a, True)
+
+    old_view = db.open_runtime()
+    old_rev, old_read = old_view.__enter__()
+    assert old_read('renderer') == old_body
+
+    # 3) Publish B and align its bodies; the callback is the deterministic
+    #    hand-off point where another instance may still change the keys.
+    rev_b = db.publish_release((), (('runtime.manifest', manifest({
+        'renderer': ('cfg.renderer', new_body),
+        'route': ('cfg.route', b'/api/v2')})),)).revision
+    db.put('cfg.renderer', new_body)
+    db.put('cfg.route', b'/api/v2')
+
+    def before_switch():
+        assert old_read('renderer') == old_body   # the old version stays complete
+
+    assert db.activate_runtime(before_switch=before_switch) == (rev_b, True)
+    assert old_read('renderer') == old_body       # context pinned at entry
+    old_view.__exit__(None, None, None)
+
+    with db.open_runtime() as (revision, read):
+        assert revision == rev_b and read('renderer') == new_body
+```
+
+The same flow with the missing-key refusal, a mid-switch drift (`runtime_changed`), a process exiting inside `before_switch`, late release re-judgement reverting the winning manifest, and a rebuild replacing the ordinary-key set is exercised by `test_runtime.py`; `demo.py` prints a one-line walkthrough as its fourth demonstration.
+
 ## Run locally
 
 Python 3.9+ with SQLite 3.24+ and the standard library. The samples exchange synthetic feature-banner values between two temporary databases.
@@ -177,6 +267,7 @@ Expected demonstration output:
 stale_update=ignored delete=2 reopened=absent replacement=3 value=new
 compacted=2 tombstones=1 stale=wrong_epoch bare=frame_required truncated=invalid_snapshot rejoined=2 outsider=removed
 repair=4/3 fetched=route then=5/1 local_kept=kept interrupted=nothing-imported retried=extra
+runtime=missing->not_ready filled->A callback=runtime_changed keeps=A switched=B old_view=A new_view=B repeat=False
 ```
 
-The second line runs the minimal rebuild flow in `demo.py`: adopt two legacy databases, reclaim a tombstone on the primary, watch the old standby frame get rejected, retry a truncated install, and finish with the primary's snapshot. The third line runs a minimal on-demand repair: only the missing body is fetched, a later source write is picked up on the next round, and an interrupted transfer imports nothing but is retried successfully.
+The second line runs the minimal rebuild flow in `demo.py`: adopt two legacy databases, reclaim a tombstone on the primary, watch the old standby frame get rejected, retry a truncated install, and finish with the primary's snapshot. The third line runs a minimal on-demand repair: only the missing body is fetched, a later source write is picked up on the next round, and an interrupted transfer imports nothing but is retried successfully. The fourth line runs the runtime-configuration flow: a manifest whose ordinary keys are absent is rejected, the bodies are filled and version A activates, a callback-induced drift aborts the B switch while A keeps serving, B then switches atomically, a pre-switch reader remains pinned to A, and a repeated activation of B is a no-op.
