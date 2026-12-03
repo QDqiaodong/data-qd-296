@@ -250,6 +250,81 @@ with tempfile.TemporaryDirectory() as tmp:
 
 The same flow with the missing-key refusal, a mid-switch drift (`runtime_changed`), a process exiting inside `before_switch`, late release re-judgement reverting the winning manifest, and a rebuild replacing the ordinary-key set is exercised by `test_runtime.py`; `demo.py` prints a one-line walkthrough as its fourth demonstration.
 
+## Resumable recovery-point archives
+
+A managed replica can archive one committed view of its ordinary keys into a separately mounted local directory and later restore a few mistaken keys from it without rolling back the whole database, any release, or the enabled runtime configuration.
+
+`save_recovery(directory, *, after_body=None)` writes the recovery point into the caller-owned `directory`. A first call fixes one committed ordinary-key view; ordinary `put`/`delete`/`get` through an independent instance keep working while the archive runs, because the view is a WAL read snapshot and bodies stream out one at a time. The completion marker is `manifest.json`, a UTF-8 JSON object with:
+
+- `version` (integer `1`), `members` (the ordered node names), `source` (the local node), `epoch` and `tick` (the ordinary-key clock of the view);
+- `entries`, strictly sorted by key, each `[key, tick, node, size, digest]`. Tombstones carry `null` for both `size` and `digest`; a live value (including zero-byte `b''`) carries its byte length and lowercase SHA-256 hex digest. Bodies are stored once per digest as `bodies/<digest>`, so identical content on different keys occupies one file.
+
+There is no `manifest.json` while the archive is unfinished. A process that exits mid-transfer leaves the fully persisted bodies in place; calling `save_recovery` again with the same directory fixes a fresh committed view, verifies each matching body already on disk and reuses it, repairs any corrupted body, and discards bodies the new view does not reference. A view is never stitched together from two snapshots: every index entry and every body comes from the one view selected by that attempt. When a body is newly written and durably fsynced, `after_body(digest, size)` is invoked once, in order, and only after it returns is the next body confirmed; the body is already readable from `bodies/<digest>` during the callback, even though `manifest.json` does not exist yet. An `OSError` raised by the callback propagates unchanged and leaves the directory resumable. Re-calling on an already completed, intact archive returns the original index without changing any file or invoking the callback; a corrupted completed archive raises `ReplicationRejected('recovery_invalid')`, and an archive whose source node or members differ raises `recovery_wrong_source`. At most one unfinished archive runs per source database and one saver per directory, both enforced with advisory locks.
+
+`recover_ordinary(directory, *, epoch, expected, before_apply=None)` restores selected keys from a completed archive whose `source` and `members` match this database. `epoch` is the caller-observed **live** epoch (an older archive epoch is allowed; a future archive epoch raises `recovery_wrong_epoch`). `expected` maps one to thirty-two distinct ordinary keys to the live `(tick, node)` revision the caller observed, or `None` when the key has no live record (missing or tombstoned — tombstones have revisions too). The manifest and every body the requested keys need are fully validated first: an absent marker is `recovery_incomplete`, while a malformed index or a missing/corrupt required body is `recovery_invalid`. When everything needed is staged and before the live store is touched, `before_apply()` (if given) is called once with no arguments; an independent instance may write inside it and an `OSError` propagates unchanged.
+
+The actual write is one atomic transaction that re-checks the live epoch and **every** expected revision. Any mismatch rejects the whole batch with `recovery_changed` and consumes no ordinary clock tick. Accepted changes follow the archive semantics — an archived live value is written, while an archived tombstone or an archive-absent key ends unreadable (an already unreadable key gets no new record); an identical live value is not rewritten, and empty `bytes` stays a live value. Changed keys receive consecutive new local `Record` versions in ascending key order starting one tick above the pre-commit clock, and the method returns the new records (an empty tuple when nothing changed). The new records exchange through the ordinary frame API; releases, the enabled runtime configuration and its readers, the live epoch and the database identity are never touched. Both entry points exist on managed replicas only — an unmanaged database raises `ValueError`.
+
+Because each body is streamed and hashed one value at a time and each archive body is a single fsynced file, a process capped at 72 MiB of virtual address space can save and resume a legal recovery point holding at least 96 MiB of distinct bodies. The source database directory grows by at most 12 MiB beyond its pre-save peak (WAL and temporary files counted) for the bounded concurrent writes, and each save's archive-directory peak is at most the deduplicated body total of the view it selected plus 12 MiB.
+
+```python
+import tempfile
+from pathlib import Path
+from replica import Replica, ReplicationRejected
+
+MEMBERS = ('primary', 'standby')
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    db = Replica(tmp / 'site.db', 'primary', members=MEMBERS)
+    db.put('empty', b'')              # zero-byte live value in the archive
+    db.delete('gone')                 # tombstone in the archive
+    db.put('live', b'archive-live')
+    archive = tmp / 'archive'
+
+    # An interrupted first attempt leaves no manifest but keeps bodies that
+    # already reached disk; resuming with the same directory reuses them.
+    seen = []
+    def after_body(digest, size):
+        seen.append(digest)
+        if len(seen) == 1:
+            raise OSError('connection lost')
+    try:
+        db.save_recovery(archive, after_body=after_body)
+    except OSError:
+        pass
+    assert not (archive / 'manifest.json').exists()
+    index = db.save_recovery(archive)     # resume against a fresh view
+    assert (archive / 'manifest.json').exists()
+
+    # Mistaken edits must now be selectively undone.
+    db.put('empty', b'mistaken')
+    db.put('gone', b'mistaken')
+    db.put('live', b'mistaken')
+    db.put('never', b'mistaken')
+    expected = {record.key: record.stamp for record in db.export()}
+
+    # Someone fixes one key before the apply: rewriting it with the same bytes
+    # still changes its revision, so re-read the live revisions and re-request
+    # instead of forcing the operator's stale view back into place.
+    def before_apply():
+        Replica(tmp / 'site.db', 'primary',
+                members=MEMBERS).put('empty', b'mistaken')
+    try:
+        db.recover_ordinary(archive, epoch=1, expected=expected,
+                            before_apply=before_apply)
+    except ReplicationRejected as exc:
+        assert exc.reason == 'recovery_changed'
+    db = Replica(tmp / 'site.db', 'primary', members=MEMBERS)
+    expected = {record.key: record.stamp for record in db.export()
+                if record.key in ('empty', 'gone', 'live', 'never')}
+    records = db.recover_ordinary(archive, epoch=1, expected=expected)
+    assert db.get('empty') == b'' and db.get('live') == b'archive-live'
+    assert db.get('gone') is None and db.get('never') is None
+    print([record.key for record in records])
+```
+
+The interrupted save/resume, content-addressed body reuse, the `recovery_incomplete`/`recovery_invalid`/`recovery_changed`/`recovery_wrong_epoch`/`recovery_wrong_source` decisions, the 96 MiB-under-72 MiB heavy scenario and the selective restore alongside a preserved release and enabled runtime configuration are covered by `test_recovery.py`; `demo.py` prints a one-line walkthrough as its fifth demonstration.
+
 ## Run locally
 
 Python 3.9+ with SQLite 3.24+ and the standard library. The samples exchange synthetic feature-banner values between two temporary databases.
@@ -268,6 +343,7 @@ stale_update=ignored delete=2 reopened=absent replacement=3 value=new
 compacted=2 tombstones=1 stale=wrong_epoch bare=frame_required truncated=invalid_snapshot rejoined=2 outsider=removed
 repair=4/3 fetched=route then=5/1 local_kept=kept interrupted=nothing-imported retried=extra
 runtime=missing->not_ready filled->A callback=runtime_changed keeps=A switched=B old_view=A new_view=B repeat=False
+recovery=restored/4 retried_bodies=2 stale=recovery_changed resume=reused
 ```
 
-The second line runs the minimal rebuild flow in `demo.py`: adopt two legacy databases, reclaim a tombstone on the primary, watch the old standby frame get rejected, retry a truncated install, and finish with the primary's snapshot. The third line runs a minimal on-demand repair: only the missing body is fetched, a later source write is picked up on the next round, and an interrupted transfer imports nothing but is retried successfully. The fourth line runs the runtime-configuration flow: a manifest whose ordinary keys are absent is rejected, the bodies are filled and version A activates, a callback-induced drift aborts the B switch while A keeps serving, B then switches atomically, a pre-switch reader remains pinned to A, and a repeated activation of B is a no-op.
+The second line runs the minimal rebuild flow in `demo.py`: adopt two legacy databases, reclaim a tombstone on the primary, watch the old standby frame get rejected, retry a truncated install, and finish with the primary's snapshot. The third line runs a minimal on-demand repair: only the missing body is fetched, a later source write is picked up on the next round, and an interrupted transfer imports nothing but is retried successfully. The fourth line runs the runtime-configuration flow: a manifest whose ordinary keys are absent is rejected, the bodies are filled and version A activates, a callback-induced drift aborts the B switch while A keeps serving, B then switches atomically, a pre-switch reader remains pinned to A, and a repeated activation of B is a no-op. The fifth line runs the recovery-point flow: an interrupted archive resumes against the same directory while reusing the body already persisted, a stale selective request is rejected with `recovery_changed`, and the successful restore recovers the empty value, the archive body and the two deletions in key order.

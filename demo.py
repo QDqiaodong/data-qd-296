@@ -247,6 +247,71 @@ def runtime_config(root):
     return rel_a.revision, rel_b.revision
 
 
+def recovery_point(root):
+    """Resumable ordinary-key archive plus a selective, checked recovery."""
+    path = root / 'recovery.db'
+    db = Replica(path, 'primary', members=MEMBERS)
+    db.put('empty', b'placeholder')
+    db.put('gone', b'placeholder')
+    db.put('live', b'old-live')
+
+    archive = root / 'archive'
+    transferred = []
+
+    def after_body(digest, size):
+        transferred.append(digest)
+        if len(transferred) == 1:
+            # A simulated transport failure leaves no completion marker; the
+            # one persisted body stays reusable on the retry.
+            raise OSError('transport reset')
+
+    try:
+        db.save_recovery(archive, after_body=after_body)
+    except OSError:
+        pass
+    assert not (archive / 'manifest.json').exists()
+    survivor = transferred[0]
+
+    # The point-in-time view is fixed before the mistaken edits land.
+    db.put('empty', b'')
+    db.delete('gone')
+    db.put('live', b'archive-live')
+
+    retried = []
+    index = db.save_recovery(
+        archive, after_body=lambda digest, size: retried.append(digest))
+    assert survivor not in retried          # the intact body was not resent
+    assert index['version'] == 1
+    assert (archive / 'manifest.json').exists()
+
+    # Operations now drift a few keys away from the archived view.
+    site = Replica(path, 'primary', members=MEMBERS)
+    site.put('empty', b'mistaken')
+    site.put('gone', b'mistaken')
+    site.put('live', b'mistaken')
+    site.put('never', b'mistaken')
+    expected = {record.key: record.stamp for record in site.export()}
+
+    # Stale expectations are rejected atomically: re-read, then re-request.
+    stale = dict(expected)
+    stale['live'] = (999, 'standby')
+    try:
+        site.recover_ordinary(archive, epoch=1, expected=stale)
+    except ReplicationRejected as exc:
+        assert exc.reason == 'recovery_changed'
+    else:
+        raise AssertionError('recovery_changed expected')
+
+    records = site.recover_ordinary(archive, epoch=1, expected=expected)
+    assert [record.key for record in records] == \
+        ['empty', 'gone', 'live', 'never']
+    assert site.get('empty') == b''
+    assert site.get('gone') is None
+    assert site.get('live') == b'archive-live'
+    assert site.get('never') is None
+    return len(records), len(retried)
+
+
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         assert exercise(Path(tmp)) == (2, 3, b'new')
@@ -263,3 +328,7 @@ if __name__ == '__main__':
         assert runtime_config(Path(tmp)) == ((1, 'primary'), (2, 'primary'))
         print('runtime=missing->not_ready filled->A callback=runtime_changed '
               'keeps=A switched=B old_view=A new_view=B repeat=False')
+    with TemporaryDirectory() as tmp:
+        recovered, resent = recovery_point(Path(tmp))
+        print('recovery=restored/%d retried_bodies=%d stale=recovery_changed '
+              'resume=reused' % (recovered, resent))

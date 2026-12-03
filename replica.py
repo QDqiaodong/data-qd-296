@@ -31,6 +31,11 @@ RUNTIME_MANIFEST_KEY = 'runtime.manifest'
 MAX_RUNTIME_ENTRIES = 512
 _RUNTIME_HEX = frozenset('0123456789abcdef')
 
+RECOVERY_VERSION = 1
+RECOVERY_EXPECTED_LIMIT = 32
+_RECOVERY_MANIFEST = 'manifest.json'
+_RECOVERY_BODIES = 'bodies'
+
 
 @dataclass(frozen=True)
 class Release:
@@ -1677,3 +1682,393 @@ class Replica:
             yield revision, read
         finally:
             db.close()
+
+    # ------------------------------------------------- recovery-point archive
+
+    def _recovery_source_lock_path(self):
+        return f'{self.path}.recovery'
+
+    def _acquire_exclusive_lock(self, lock_path, busy_reason):
+        """Take an advisory non-blocking exclusive lock on ``lock_path``."""
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                raise ValueError(busy_reason)
+        return fd
+
+    @staticmethod
+    def _release_exclusive_lock(fd):
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+    def _acquire_archive_lock(self, directory):
+        os.makedirs(directory, exist_ok=True)
+        return self._acquire_exclusive_lock(
+            os.path.join(directory, '.recovery.lock'),
+            'a recovery save is already in progress for this directory')
+
+    @staticmethod
+    def _is_hex_digest(name):
+        return isinstance(name, str) and len(name) == 64 and all(
+            ch in _RUNTIME_HEX for ch in name)
+
+    @staticmethod
+    def _fsync_dir(path):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _body_path(directory, digest):
+        return os.path.join(directory, _RECOVERY_BODIES, digest)
+
+    @classmethod
+    def _body_file_matches(cls, directory, digest, size):
+        """Full streaming length + SHA-256 check of one archived body."""
+        path = cls._body_path(directory, digest)
+        try:
+            hasher = hashlib.sha256()
+            seen = 0
+            with open(path, 'rb') as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    seen += len(chunk)
+                    hasher.update(chunk)
+            return seen == size and hasher.hexdigest() == digest
+        except OSError:
+            return False
+
+    def _parse_recovery_manifest(self, directory):
+        """Load and fully validate a completed recovery-point manifest.
+
+        Identity mismatches raise ``recovery_wrong_source``; every other shape,
+        range or missing-body problem raises ``recovery_invalid``.
+        """
+        path = os.path.join(directory, _RECOVERY_MANIFEST)
+        try:
+            with open(path, 'r', encoding='utf-8') as fh:
+                manifest = json.load(fh)
+        except (OSError, ValueError):
+            raise ReplicationRejected('recovery_invalid') from None
+        if not isinstance(manifest, dict):
+            raise ReplicationRejected('recovery_invalid')
+        if manifest.get('version') != RECOVERY_VERSION:
+            raise ReplicationRejected('recovery_invalid')
+        members = manifest.get('members')
+        if not isinstance(members, list) or len(members) != 2:
+            raise ReplicationRejected('recovery_invalid')
+        if tuple(members) != self._members:
+            raise ReplicationRejected('recovery_wrong_source')
+        source = manifest.get('source')
+        try:
+            self._check_name(source)
+        except ValueError:
+            raise ReplicationRejected('recovery_invalid') from None
+        if source != self.node:
+            raise ReplicationRejected('recovery_wrong_source')
+        epoch = manifest.get('epoch')
+        tick = manifest.get('tick')
+        if type(epoch) is not int or not 0 < epoch < TICK_LIMIT:
+            raise ReplicationRejected('recovery_invalid')
+        if type(tick) is not int or not 0 <= tick < TICK_LIMIT:
+            raise ReplicationRejected('recovery_invalid')
+        raw_entries = manifest.get('entries')
+        if not isinstance(raw_entries, list) or len(raw_entries) > MAX_RECORDS:
+            raise ReplicationRejected('recovery_invalid')
+        entries = []
+        previous = None
+        for item in raw_entries:
+            if not isinstance(item, list) or len(item) != 5:
+                raise ReplicationRejected('recovery_invalid')
+            key, record_tick, node, size, digest = item
+            try:
+                self._check_name(key)
+                self._check_name(node)
+            except ValueError:
+                raise ReplicationRejected('recovery_invalid') from None
+            if previous is not None and key <= previous:
+                raise ReplicationRejected('recovery_invalid')
+            previous = key
+            if type(record_tick) is not int or not 0 < record_tick < TICK_LIMIT:
+                raise ReplicationRejected('recovery_invalid')
+            if node not in self._members:
+                raise ReplicationRejected('recovery_invalid')
+            if record_tick > tick:
+                raise ReplicationRejected('recovery_invalid')
+            if size is None:
+                if digest is not None:
+                    raise ReplicationRejected('recovery_invalid')
+            else:
+                if type(size) is not int or not 0 <= size <= MAX_VALUE_BYTES:
+                    raise ReplicationRejected('recovery_invalid')
+                if not self._is_hex_digest(digest):
+                    raise ReplicationRejected('recovery_invalid')
+            entries.append((key, record_tick, node, size, digest))
+        return manifest, entries
+
+    def _load_completed_recovery(self, directory):
+        """Validate a completed archive and return its original index dict."""
+        manifest, entries = self._parse_recovery_manifest(directory)
+        for key, record_tick, node, size, digest in entries:
+            if size is not None and not self._body_file_matches(
+                    directory, digest, size):
+                raise ReplicationRejected('recovery_invalid')
+        return manifest
+
+    def _build_recovery(self, directory, after_body):
+        """Stream one committed ordinary-key view into a fresh recovery point.
+
+        Each body is handled while its row is fetched, so only one 256 KiB
+        value is resident at a time.  Bodies that finish durably stay on disk
+        even if the attempt later fails: there is no completion marker yet,
+        and a retry verifies and reuses them instead of transferring again.
+        """
+        db = sqlite3.connect(self.path, timeout=2)
+        try:
+            db.isolation_level = None
+            # One body (at most 256 KiB) rides in memory at a time; keep the
+            # page cache small so a 72 MiB process can archive 96 MiB.
+            db.execute('PRAGMA cache_size=-1024')
+            db.execute('BEGIN')
+            epoch = db.execute(
+                'SELECT epoch FROM managed WHERE id=1').fetchone()[0]
+            tick = db.execute(
+                'SELECT tick FROM replica WHERE id=1').fetchone()[0]
+            count = db.execute('SELECT COUNT(*) FROM records').fetchone()[0]
+            if count > MAX_RECORDS:
+                raise ValueError('record limit exceeded')
+
+            bodies_dir = os.path.join(directory, _RECOVERY_BODIES)
+            os.makedirs(bodies_dir, exist_ok=True)
+            # Staging leftovers of an earlier interrupted attempt never count
+            # as a body of the view currently being built.
+            for name in os.listdir(bodies_dir):
+                if name.endswith('.tmp'):
+                    try:
+                        os.unlink(os.path.join(bodies_dir, name))
+                    except OSError:
+                        pass
+            for name in os.listdir(directory):
+                if name.endswith('.tmp'):
+                    try:
+                        os.unlink(os.path.join(directory, name))
+                    except OSError:
+                        pass
+
+            entries = []
+            seen_digests = set()
+            cursor = db.execute(
+                'SELECT key,tick,node,value FROM records ORDER BY key')
+            while True:
+                row = cursor.fetchone()
+                if row is None:
+                    break
+                key, record_tick, node, value = row
+                if value is None:
+                    size, digest = None, None
+                else:
+                    size = len(value)
+                    digest = hashlib.sha256(value).hexdigest()
+                    if digest not in seen_digests:
+                        seen_digests.add(digest)
+                        if not self._body_file_matches(directory, digest, size):
+                            # An intact body of an earlier interrupted attempt
+                            # is reused byte for byte; a corrupted one is
+                            # replaced atomically.
+                            final_path = self._body_path(directory, digest)
+                            tmp_path = f'{final_path}.{os.getpid()}.tmp'
+                            with open(tmp_path, 'wb') as fh:
+                                fh.write(value)
+                                fh.flush()
+                                os.fsync(fh.fileno())
+                            os.replace(tmp_path, final_path)
+                            self._fsync_dir(bodies_dir)
+                            if after_body is not None:
+                                after_body(digest, size)
+                entries.append([key, record_tick, node, size, digest])
+            cursor.close()
+            index = {
+                'version': RECOVERY_VERSION,
+                'members': list(self._members),
+                'source': self.node,
+                'epoch': epoch,
+                'tick': tick,
+                'entries': entries,
+            }
+
+            # Drop bodies no entry of this view references, so retries can
+            # never accumulate bodies abandoned by an earlier chosen view.
+            for name in os.listdir(bodies_dir):
+                full = os.path.join(bodies_dir, name)
+                if self._is_hex_digest(name):
+                    if name not in seen_digests:
+                        try:
+                            os.unlink(full)
+                        except OSError:
+                            pass
+                elif name.endswith('.tmp'):
+                    try:
+                        os.unlink(full)
+                    except OSError:
+                        pass
+
+            manifest_path = os.path.join(directory, _RECOVERY_MANIFEST)
+            tmp_manifest = f'{manifest_path}.{os.getpid()}.tmp'
+            with open(tmp_manifest, 'w', encoding='utf-8') as fh:
+                json.dump(index, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_manifest, manifest_path)
+            self._fsync_dir(directory)
+            return index
+        finally:
+            try:
+                if db.in_transaction:
+                    db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            db.close()
+
+    def save_recovery(self, directory, *, after_body=None):
+        """Save one resumable content-addressed recovery point.
+
+        A first call fixes one committed ordinary-key view; a retry on the
+        same directory fixes a fresh view and either reuses every intact body
+        already present or replaces corrupted ones. ``manifest.json`` appears
+        only when the whole chosen view is durably archived; re-calling on a
+        completed, intact archive returns the original index without touching
+        any file or invoking ``after_body``.
+        """
+        self._require_managed()
+        if after_body is not None and not callable(after_body):
+            raise TypeError('after_body must be callable')
+        directory = os.fspath(directory)
+        archive_lock = self._acquire_archive_lock(directory)
+        try:
+            if os.path.exists(os.path.join(directory, _RECOVERY_MANIFEST)):
+                return self._load_completed_recovery(directory)
+            # One unfinished archive per source database at a time.
+            source_lock = self._acquire_exclusive_lock(
+                self._recovery_source_lock_path(),
+                'a recovery save for this source is already in progress')
+            try:
+                return self._build_recovery(directory, after_body)
+            finally:
+                self._release_exclusive_lock(source_lock)
+        finally:
+            self._release_exclusive_lock(archive_lock)
+
+    def recover_ordinary(self, directory, *, epoch, expected, before_apply=None):
+        """Selectively restore ordinary keys from a completed recovery point.
+
+        Every key in ``expected`` (1 to 32 distinct keys) is checked against
+        its observed live revision, or ``None`` for an absent/tombstoned key,
+        inside one transaction together with the current epoch; any mismatch
+        rejects the whole batch without advancing the ordinary clock.
+        """
+        self._require_managed()
+        if type(epoch) is not int or not 0 < epoch < TICK_LIMIT:
+            raise ValueError('invalid recovery epoch')
+        if not isinstance(expected, dict) or not 1 <= len(expected) <= \
+                RECOVERY_EXPECTED_LIMIT:
+            raise ValueError('expected must map 1 to 32 distinct keys')
+        for key, revision in expected.items():
+            self._check_name(key)
+            if revision is not None:
+                self._check_revision(revision, self._members)
+        if before_apply is not None and not callable(before_apply):
+            raise TypeError('before_apply must be callable')
+        directory = os.fspath(directory)
+        if not os.path.exists(os.path.join(directory, _RECOVERY_MANIFEST)):
+            raise ReplicationRejected('recovery_incomplete')
+        manifest, entries = self._parse_recovery_manifest(directory)
+        if manifest['epoch'] > epoch:
+            raise ReplicationRejected('recovery_wrong_epoch')
+        by_key = {entry[0]: entry for entry in entries}
+        for key in expected:
+            entry = by_key.get(key)
+            if entry is not None and entry[3] is not None:
+                if not self._body_file_matches(directory, entry[4], entry[3]):
+                    raise ReplicationRejected('recovery_invalid')
+
+        # Everything this batch needs is staged and verified; the hand-off
+        # callback may write through an independent instance.
+        if before_apply is not None:
+            before_apply()
+
+        with self._connect(write=True) as db:
+            current_epoch = db.execute(
+                'SELECT epoch FROM managed WHERE id=1').fetchone()[0]
+            if current_epoch != epoch:
+                raise ReplicationRejected('recovery_wrong_epoch')
+            local_tick = db.execute(
+                'SELECT tick FROM replica WHERE id=1').fetchone()[0]
+            if type(local_tick) is not int or not 0 <= local_tick < TICK_LIMIT:
+                raise ValueError('clock is out of range')
+            total = db.execute('SELECT COUNT(*) FROM records').fetchone()[0]
+            changes = []
+            for key in sorted(expected):
+                row = db.execute(
+                    'SELECT tick,node,value FROM records WHERE key=?',
+                    (key,)).fetchone()
+                observed = None if row is None else (row[0], row[1])
+                if observed != expected[key]:
+                    raise ReplicationRejected('recovery_changed')
+                entry = by_key.get(key)
+                archive_live = entry is not None and entry[3] is not None
+                if archive_live:
+                    with open(self._body_path(directory, entry[4]),
+                              'rb') as fh:
+                        archived_value = fh.read()
+                    if len(archived_value) != entry[3] or \
+                            hashlib.sha256(archived_value).hexdigest() != entry[4]:
+                        raise ReplicationRejected('recovery_invalid')
+                    if row is None or row[2] is None or row[2] != archived_value:
+                        changes.append((key, archived_value))
+                else:
+                    # Archive tombstone or archive absence: the key must end
+                    # unreadable.  An already unreadable key needs no record.
+                    if row is not None and row[2] is not None:
+                        changes.append((key, None))
+            if not changes:
+                return ()
+            new_tick = local_tick
+            written = []
+            for key, value in changes:
+                new_tick += 1
+                if new_tick >= TICK_LIMIT:
+                    raise ValueError('clock is out of range')
+                record = Record(key, new_tick, self.node, value)
+                self._validate_managed_record(record)
+                if value is None:
+                    # A tombstone always replaces an existing live row.
+                    if db.execute(
+                            'SELECT 1 FROM records WHERE key=?',
+                            (key,)).fetchone() is None:
+                        raise ReplicationRejected('recovery_invalid')
+                elif db.execute(
+                        'SELECT 1 FROM records WHERE key=?',
+                        (key,)).fetchone() is None:
+                    if total >= MAX_RECORDS:
+                        raise ValueError('record limit exceeded')
+                    total += 1
+                self._save(db, record)
+                written.append(record)
+            db.execute('UPDATE replica SET tick=? WHERE id=1', (new_tick,))
+            return tuple(written)
