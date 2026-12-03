@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -78,6 +79,76 @@ def rejoin(root):
     return 2, 1, 'wrong_epoch', 'frame_required', 'invalid_snapshot'
 
 
+def repair(root):
+    """One on-demand repair round, plus retry after a transport failure."""
+    primary_path, standby_path = root / 'rp.db', root / 'rs.db'
+    primary = Replica(primary_path, 'primary', members=MEMBERS)
+    standby = Replica(standby_path, 'standby', members=MEMBERS)
+
+    # Same body on both sites at different revisions, a source-only key, and
+    # a source-side deletion.  The primary's revisions all win.
+    standby.put('bundle', b'B')     # tick 1, standby
+    standby.put('gone', b'g')       # tick 2, standby
+    primary.put('bundle', b'B')     # tick 1, primary (loses to standby)
+    primary.put('route', b'R')      # tick 2
+    primary.put('bundle', b'B')     # tick 3, primary: wins, same body reused
+    primary.delete('gone')          # tick 4: wins, tombstone
+
+    fetched = []
+
+    @contextmanager
+    def open_remote():
+        with primary.open_repair() as (offer, fetch):
+            def counted(keys):
+                fetched.append(keys)
+                return fetch(keys)
+            yield offer, counted
+
+    tick, changed = standby.repair_from(open_remote)
+    assert fetched == [('route',)], fetched          # only the missing body
+    assert (tick, changed) == (4, 3), (tick, changed)
+    assert standby.get('bundle') == b'B' and standby.get('route') == b'R'
+    assert standby.get('gone') is None
+
+    # A later source write is picked up by another on-demand round.
+    primary.put('route', b'R2')
+    fetched.clear()
+    assert standby.repair_from(open_remote) == (5, 1)
+    assert fetched == [('route',)] and standby.get('route') == b'R2'
+
+    # An interrupted transfer imports nothing; the same factory retries.
+    primary.put('extra', b'X')
+    primary.put('bundle', b'B')      # a fresh source revision worth reusing
+    standby.put('local', b'kept')    # a local write during the outage
+
+    @contextmanager
+    def interrupted():
+        with primary.open_repair() as (offer, fetch):
+            def broken(keys):
+                inner = fetch(keys)
+
+                def gen():
+                    yield next(inner)          # hand over one body...
+                    raise OSError('transport reset')
+                return gen()
+            yield offer, broken
+
+    before = tuple(record.key for record in standby.export())
+    try:
+        standby.repair_from(interrupted)
+    except OSError:
+        pass
+    else:
+        raise AssertionError('transport failure expected')
+    reopened = Replica(standby_path, 'standby', members=MEMBERS)
+    # Nothing from the failed round landed; the local write survived.
+    assert tuple(record.key for record in reopened.export()) == before
+    assert reopened.get('extra') is None
+    reopened.repair_from(open_remote)
+    assert reopened.get('extra') == b'X' and reopened.get('local') == b'kept'
+    return tick, changed
+
+
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         assert exercise(Path(tmp)) == (2, 3, b'new')
@@ -86,3 +157,7 @@ if __name__ == '__main__':
         assert rejoin(Path(tmp)) == (2, 1, 'wrong_epoch', 'frame_required', 'invalid_snapshot')
         print('compacted=2 tombstones=1 stale=wrong_epoch bare=frame_required '
               'truncated=invalid_snapshot rejoined=2 outsider=removed')
+    with TemporaryDirectory() as tmp:
+        assert repair(Path(tmp)) == (4, 3)
+        print('repair=4/3 fetched=route then=5/1 local_kept=kept '
+              'interrupted=nothing-imported retried=extra')

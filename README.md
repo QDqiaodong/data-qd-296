@@ -106,6 +106,60 @@ except OSError:
 
 Release limits: at most 16 checks and 1–16 writes per release, 128 candidates recorded per node, 512 distinct keys across all candidates, 128 items per receive batch (resends included), and 16 keys per `read_release`. Values follow the managed 256 KiB cap. A 72 MiB address-space process can receive and judge a 96 MiB batch: payloads stream one release at a time, staging commits into the final tables, and the target's peak extra storage stays within the sum of the input values plus 16 MiB. The release entry points are only available on managed replicas; an unmanaged database raises `ValueError`.
 
+## On-demand ordinary-key repair
+
+Two sites of the same epoch can each write ordinary keys while disconnected. Instead of exchanging a whole frame, one site publishes a manifest of its committed ordinary keys and the other requests only the bodies it is actually missing. The caller owns the transport: metadata first, then the bodies needed for this round. Both sites keep accepting local writes throughout.
+
+`open_repair()` is the source-side context manager. It fixes one committed view and yields `(offer, fetch)`:
+
+- `offer` is `RepairOffer(epoch, source, tick, entries)`, where `tick` is the source's ordinary-key clock (possibly zero) and `entries` is a tuple of `RepairEntry(key, tick, node, size, digest)` sorted strictly by key, tombstones included.
+- For a live value, `size` is its byte length (non-negative; empty `bytes` is live) and `digest` is `hashlib.sha256(value).digest()`. For a tombstone both are `None`. The manifest never carries bodies.
+- `fetch(keys)` accepts a non-empty, strictly ascending tuple of keys that are live on the manifest. It returns a one-shot iterator of `Record`s in request order. Invalid requests raise `ValueError`. If a listed revision can no longer be served, `fetch` ends the attempt with `ReplicationRejected('repair_stale')` even after yielding some bodies. Closing the context releases the transfer resources.
+
+The target calls `repair_from(open_remote)`, where `open_remote` is a no-argument context factory yielding the same `(offer, fetch)` pair. It may wrap the peer's `open_repair` directly or carry the data across a process boundary; the target touches no source state outside the factory. If no bodies are needed, `fetch` is never called. Each attempt compares the manifest against one committed target view using the ordinary `(tick, node)` rule:
+
+- A higher source revision requests its live body. If the target already holds a live value of the same length and digest, the body is reused and only the revision is updated.
+- Missing keys, tombstones and empty live values follow their usual semantics.
+- Same revision but different content or deletion state raises `ConflictingStamp`; no side is chosen. `wrong_peer` and `wrong_epoch` are raised before any body request.
+
+`repair_from` returns `(offer.tick, count)` where `count` is the number of keys actually added or replaced. All bodies, revisions and tombstones commit in one transaction that advances the target clock to `max(local, offer.tick)` even when nothing was requested. Validation of the response (versions, order, keys, lengths, digests) covers the whole batch before writing: missing/excess items or an invalid manifest raise `ReplicationRejected('invalid_repair')`.
+
+If concurrent local writes push the final key count over 512, the whole repair is rejected with `record_limit`. If a body that was going to be reused is rewritten after the request but the source revision still wins, the target may finish the attempt or reopen the factory once and re-plan from a fresh manifest. Ordinary writes, body reads and transport waits may overlap the repair. Any failure leaves the repair's keys and clock unimported; a process that dies mid-transfer reopens to its previously committed local writes. `OSError` from the transport propagates unchanged and a later retry with the same factory succeeds.
+
+```python
+from contextlib import contextmanager
+from replica import Replica
+
+primary = Replica('primary.db', 'primary', members=('primary', 'standby'))
+standby = Replica('standby.db', 'standby', members=('primary', 'standby'))
+
+# open_repair is already a no-argument context factory, so it can be passed
+# straight through on one process.  A real transport wraps it to move the
+# manifest and requested bodies to the other machine:
+tick, changed = standby.repair_from(primary.open_repair)
+
+# For a network/file transport, decorate the wrapper as a context factory:
+@contextmanager
+def open_remote():
+    with primary.open_repair() as (offer, fetch):
+        yield offer, fetch        # exchange metadata, then stream bodies
+
+tick, changed = standby.repair_from(open_remote)
+```
+
+An interrupted transfer is retried with the same factory; previously committed local writes are kept:
+
+```python
+try:
+    standby.repair_from(open_remote)      # may raise OSError mid-stream
+except OSError:
+    standby = Replica('standby.db', 'standby',
+                      members=('primary', 'standby'))
+    standby.repair_from(open_remote)      # reopens a fresh manifest
+```
+
+Only one repair may be in progress per database, and `compact`/`install_rebuild` are scheduled outside a repair. Repair is available on managed replicas only; an unmanaged database raises `ValueError`. Limits match the managed key space: at most 512 manifest entries (and thus at most 512 keys per `fetch` request), 1–128 UTF-8 bytes per node name or key, 256 KiB per value, and ticks below `2**63`. A manifest lists a source database whose live values can far exceed a 72 MiB address-space budget: only the manifest metadata is held at once, and requested bodies stream one at a time.
+
 ## Run locally
 
 Python 3.9+ with SQLite 3.24+ and the standard library. The samples exchange synthetic feature-banner values between two temporary databases.
@@ -122,6 +176,7 @@ Expected demonstration output:
 ```text
 stale_update=ignored delete=2 reopened=absent replacement=3 value=new
 compacted=2 tombstones=1 stale=wrong_epoch bare=frame_required truncated=invalid_snapshot rejoined=2 outsider=removed
+repair=4/3 fetched=route then=5/1 local_kept=kept interrupted=nothing-imported retried=extra
 ```
 
-The second line runs the minimal rebuild flow in `demo.py`: adopt two legacy databases, reclaim a tombstone on the primary, watch the old standby frame get rejected, retry a truncated install, and finish with the primary's snapshot.
+The second line runs the minimal rebuild flow in `demo.py`: adopt two legacy databases, reclaim a tombstone on the primary, watch the old standby frame get rejected, retry a truncated install, and finish with the primary's snapshot. The third line runs a minimal on-demand repair: only the missing body is fetched, a later source write is picked up on the next round, and an interrupted transfer imports nothing but is retried successfully.

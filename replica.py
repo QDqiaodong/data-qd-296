@@ -1,6 +1,8 @@
 """Durable last-writer-wins replication with explicit deletion records."""
+import hashlib
 import os
 import sqlite3
+import tempfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Optional
@@ -168,6 +170,23 @@ class Frame:
 
 
 @dataclass(frozen=True)
+class RepairEntry:
+    key: str
+    tick: int
+    node: str
+    size: Optional[int]
+    digest: Optional[bytes]
+
+
+@dataclass(frozen=True)
+class RepairOffer:
+    epoch: int
+    source: str
+    tick: int
+    entries: tuple
+
+
+@dataclass(frozen=True)
 class RebuildHeader:
     epoch: int
     source: str
@@ -184,6 +203,10 @@ class ReplicationRejected(ValueError):
     def __init__(self, reason):
         self.reason = reason
         super().__init__(reason)
+
+
+class _RepairRestart(Exception):
+    """Internal: abandon an attempt because the target body changed mid-flight."""
 
 
 class Replica:
@@ -538,7 +561,368 @@ class Replica:
                 self._epoch = epoch
             return epoch, reclaimed
 
-    # ------------------------------------------------------------ rebuild API
+    # --------------------------------------------------------------- repair API
+
+    def _repair_lock_path(self):
+        return f'{self.path}.repair'
+
+    def _acquire_repair_lock(self):
+        fd = os.open(self._repair_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                raise ValueError('a repair is already in progress')
+        return fd
+
+    @staticmethod
+    def _release_repair_lock(fd):
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+    @staticmethod
+    def _value_descriptor(value):
+        """Return ``(size, digest)``; both ``None`` for a tombstone."""
+        if value is None:
+            return None, None
+        return len(value), hashlib.sha256(value).digest()
+
+    @contextmanager
+    def open_repair(self):
+        """Expose one committed source view as an on-demand repair offer.
+
+        The returned ``fetch`` serves only live values listed on the manifest,
+        reading them from the same read snapshot that produced the manifest.
+        Bodies are yielded one at a time so a 72 MiB process can repair a much
+        larger source database.
+        """
+        self._require_managed()
+        lock = self._acquire_repair_lock()
+        db = sqlite3.connect(self.path, timeout=2)
+        cursor = None
+        try:
+            db.isolation_level = None
+            mode = db.execute('PRAGMA journal_mode').fetchone()[0]
+            if str(mode).lower() != 'wal':
+                db.execute('PRAGMA journal_mode=WAL')
+            db.execute('BEGIN')
+            epoch = db.execute('SELECT epoch FROM managed WHERE id=1').fetchone()[0]
+            tick = db.execute('SELECT tick FROM replica WHERE id=1').fetchone()[0]
+            entries = []
+            cursor = db.execute(
+                'SELECT key,tick,node,value FROM records ORDER BY key')
+            while True:
+                row = cursor.fetchone()
+                if row is None:
+                    break
+                key, record_tick, node, value = row
+                size, digest = self._value_descriptor(value)
+                entries.append(RepairEntry(key, record_tick, node, size, digest))
+            cursor.close()
+            cursor = None
+            offer = RepairOffer(epoch, self.node, tick, tuple(entries))
+            yield offer, lambda keys: self._repair_fetch(db, offer, keys)
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except sqlite3.Error:
+                    pass
+            try:
+                if db.in_transaction:
+                    db.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            db.close()
+            self._release_repair_lock(lock)
+
+    def _repair_fetch(self, db, offer, keys):
+        if not isinstance(keys, tuple) or not keys:
+            raise ValueError('repair fetch needs a nonempty tuple of keys')
+        lookup = {entry.key: entry for entry in offer.entries}
+        previous = None
+        for key in keys:
+            self._check_name(key)
+            if previous is not None and key <= previous:
+                raise ValueError('repair fetch keys must be strictly ascending')
+            previous = key
+            entry = lookup.get(key)
+            if entry is None or entry.size is None:
+                raise ValueError('repair fetch accepts only live manifest keys')
+
+        def records():
+            for key in keys:
+                entry = lookup[key]
+                row = db.execute(
+                    'SELECT tick,node,value FROM records WHERE key=?', (key,)).fetchone()
+                if row is None:
+                    raise ReplicationRejected('repair_stale')
+                tick, node, value = row
+                if (tick, node) != (entry.tick, entry.node):
+                    raise ReplicationRejected('repair_stale')
+                size, digest = self._value_descriptor(value)
+                if size is None or size != entry.size or digest != entry.digest:
+                    raise ReplicationRejected('repair_stale')
+                yield Record(key, tick, node, value)
+
+        return records()
+
+    @staticmethod
+    def _repair_decision(entry, target):
+        """Decide what one manifest entry does against a target descriptor.
+
+        ``target`` is ``None`` (key absent) or ``(tick, node, size, digest)``
+        with ``size``/``digest`` equal to ``None`` for a tombstone.  Raises
+        :class:`ConflictingStamp` when both sites hold the same stamp with
+        different content or deletion state.
+        """
+        if target is None:
+            return 'tombstone' if entry.size is None else 'body'
+        tick, node, size, digest = target
+        source_stamp = (entry.tick, entry.node)
+        target_stamp = (tick, node)
+        target_live = size is not None
+        same = (entry.size is not None and target_live
+                and entry.size == size and entry.digest == digest)
+        if source_stamp > target_stamp:
+            if entry.size is None:
+                return 'tombstone'
+            return 'reuse' if same else 'body'
+        if source_stamp == target_stamp:
+            if entry.size is None and not target_live:
+                return 'keep'
+            if same:
+                return 'keep'
+            raise ConflictingStamp(entry.key)
+        return 'keep'
+
+    def _validate_repair_offer(self, offer):
+        if not isinstance(offer, RepairOffer):
+            raise ReplicationRejected('invalid_repair')
+        if type(offer.epoch) is not int or not 0 < offer.epoch < TICK_LIMIT:
+            raise ReplicationRejected('invalid_repair')
+        try:
+            self._check_name(offer.source)
+        except ValueError:
+            raise ReplicationRejected('invalid_repair') from None
+        if offer.source != self._peer:
+            raise ReplicationRejected('wrong_peer')
+        if type(offer.tick) is not int or not 0 <= offer.tick < TICK_LIMIT:
+            raise ReplicationRejected('invalid_repair')
+        if not isinstance(offer.entries, tuple):
+            raise ReplicationRejected('invalid_repair')
+        if len(offer.entries) > MAX_RECORDS:
+            raise ReplicationRejected('invalid_repair')
+        previous = None
+        entries = {}
+        for entry in offer.entries:
+            if not isinstance(entry, RepairEntry):
+                raise ReplicationRejected('invalid_repair')
+            try:
+                self._check_name(entry.key)
+                self._check_name(entry.node)
+            except ValueError:
+                raise ReplicationRejected('invalid_repair') from None
+            if previous is not None and entry.key <= previous:
+                raise ReplicationRejected('invalid_repair')
+            previous = entry.key
+            if type(entry.tick) is not int or not 0 < entry.tick < TICK_LIMIT:
+                raise ReplicationRejected('invalid_repair')
+            if entry.tick > offer.tick:
+                raise ReplicationRejected('invalid_repair')
+            if entry.size is None:
+                if entry.digest is not None:
+                    raise ReplicationRejected('invalid_repair')
+            else:
+                if type(entry.size) is not int or not 0 <= entry.size <= MAX_VALUE_BYTES:
+                    raise ReplicationRejected('invalid_repair')
+                if not isinstance(entry.digest, bytes) or len(entry.digest) != 32:
+                    raise ReplicationRejected('invalid_repair')
+            entries[entry.key] = entry
+        return entries
+
+    def _repair_plan(self, offer):
+        """Compare the manifest with one committed target view.
+
+        Returns the live keys whose bodies this attempt must request.
+        """
+        requested = []
+        with self._connect() as db:
+            epoch = db.execute('SELECT epoch FROM managed WHERE id=1').fetchone()[0]
+            if epoch != offer.epoch:
+                raise ReplicationRejected('wrong_epoch')
+            cursor = db.execute(
+                'SELECT key,tick,node,value FROM records ORDER BY key')
+            row = cursor.fetchone()
+            try:
+                for entry in offer.entries:
+                    while row is not None and row[0] < entry.key:
+                        row = cursor.fetchone()
+                    target = None
+                    if row is not None and row[0] == entry.key:
+                        size, digest = self._value_descriptor(row[3])
+                        target = (row[1], row[2], size, digest)
+                        row = cursor.fetchone()
+                    if self._repair_decision(entry, target) == 'body':
+                        requested.append(entry.key)
+            finally:
+                cursor.close()
+        return requested
+
+    @contextmanager
+    def _repair_staging(self):
+        fd, path = tempfile.mkstemp(prefix='replica-repair-', suffix='.db')
+        os.close(fd)
+        db = sqlite3.connect(path, timeout=2)
+        try:
+            db.isolation_level = None
+            db.execute('CREATE TABLE staged '
+                       '(key TEXT PRIMARY KEY, tick INTEGER, node TEXT, value BLOB)')
+            yield db
+        finally:
+            db.close()
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def _repair_stage_bodies(self, staging, entries, requested, fetch):
+        if not requested:
+            return
+        iterator = fetch(tuple(requested))
+        if not hasattr(iterator, '__next__'):
+            raise ReplicationRejected('invalid_repair')
+        try:
+            for key in requested:
+                try:
+                    record = next(iterator)
+                except StopIteration:
+                    raise ReplicationRejected('invalid_repair') from None
+                if not isinstance(record, Record) or record.key != key:
+                    raise ReplicationRejected('invalid_repair')
+                entry = entries[key]
+                if (record.tick, record.node) != (entry.tick, entry.node):
+                    raise ReplicationRejected('invalid_repair')
+                value = record.value
+                if not isinstance(value, bytes):
+                    raise ReplicationRejected('invalid_repair')
+                size, digest = self._value_descriptor(value)
+                if size != entry.size or digest != entry.digest:
+                    raise ReplicationRejected('invalid_repair')
+                staging.execute('INSERT INTO staged VALUES (?,?,?,?)',
+                                (key, record.tick, record.node, value))
+            try:
+                next(iterator)
+            except StopIteration:
+                pass
+            else:
+                raise ReplicationRejected('invalid_repair')
+        finally:
+            close = getattr(iterator, 'close', None)
+            if close is not None:
+                close()
+
+    def _repair_commit(self, offer, entries, staging):
+        with self._connect(write=True) as db:
+            epoch = db.execute('SELECT epoch FROM managed WHERE id=1').fetchone()[0]
+            if epoch != offer.epoch:
+                raise ReplicationRejected('wrong_epoch')
+            known = {}
+            cursor = db.execute(
+                'SELECT key,tick,node,value FROM records ORDER BY key')
+            try:
+                while True:
+                    row = cursor.fetchone()
+                    if row is None:
+                        break
+                    size, digest = self._value_descriptor(row[3])
+                    known[row[0]] = (row[1], row[2], size, digest)
+            finally:
+                cursor.close()
+            total = db.execute('SELECT COUNT(*) FROM records').fetchone()[0]
+            changed = 0
+            restart = False
+            # Bring the current committed view into the same shape as the plan
+            # and then apply each winning entry; the read cursor is closed first
+            # so point lookups and writes never race the scan.
+            for entry in offer.entries:
+                decision = self._repair_decision(entry, known.get(entry.key))
+                if decision == 'keep':
+                    continue
+                staged = None
+                if staging is not None and entry.size is not None:
+                    staged = staging.execute(
+                        'SELECT tick,node,value FROM staged WHERE key=?',
+                        (entry.key,)).fetchone()
+                if decision == 'body':
+                    if staged is None:
+                        restart = True
+                        break
+                    value = staged[2]
+                elif decision == 'reuse':
+                    if staged is not None:
+                        value = staged[2]
+                    else:
+                        row = db.execute(
+                            'SELECT value FROM records WHERE key=?',
+                            (entry.key,)).fetchone()
+                        value = None if row is None else row[0]
+                        size, digest = self._value_descriptor(value)
+                        if size != entry.size or digest != entry.digest:
+                            restart = True
+                            break
+                else:  # tombstone
+                    value = None
+                self._save(db, Record(entry.key, entry.tick, entry.node, value))
+                changed += 1
+                if known.get(entry.key) is None:
+                    total += 1
+            if restart:
+                raise _RepairRestart()
+            if total > MAX_RECORDS:
+                raise ReplicationRejected('record_limit')
+            db.execute('UPDATE replica SET tick=MAX(tick,?) WHERE id=1', (offer.tick,))
+        return changed
+
+    def _repair_once(self, open_remote):
+        with open_remote() as pair:
+            offer, fetch = pair
+            entries = self._validate_repair_offer(offer)
+            requested = self._repair_plan(offer)
+            if requested:
+                with self._repair_staging() as staging:
+                    self._repair_stage_bodies(staging, entries, requested, fetch)
+                    changed = self._repair_commit(offer, entries, staging)
+            else:
+                changed = self._repair_commit(offer, entries, None)
+            return offer.tick, changed
+
+    def repair_from(self, open_remote):
+        self._require_managed()
+        if not callable(open_remote):
+            raise ValueError('expected a repair context factory')
+        lock = self._acquire_repair_lock()
+        try:
+            for attempt in range(2):
+                try:
+                    return self._repair_once(open_remote)
+                except _RepairRestart:
+                    if attempt == 1:
+                        raise ReplicationRejected('repair_stale') from None
+                except ReplicationRejected as exc:
+                    # The source could not serve a listed revision; a fresh
+                    # manifest may already describe the newer local state.
+                    if exc.reason != 'repair_stale' or attempt == 1:
+                        raise
+        finally:
+            self._release_repair_lock(lock)
+
+
 
     def _acquire_rebuild_lock(self):
         lock_path = f'{self.path}.rebuild'
