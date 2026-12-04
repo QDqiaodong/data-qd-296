@@ -250,6 +250,76 @@ with tempfile.TemporaryDirectory() as tmp:
 
 The same flow with the missing-key refusal, a mid-switch drift (`runtime_changed`), a process exiting inside `before_switch`, late release re-judgement reverting the winning manifest, and a rebuild replacing the ordinary-key set is exercised by `test_runtime.py`; `demo.py` prints a one-line walkthrough as its fourth demonstration.
 
+## Hot-reloading runtime service on a Unix socket
+
+`RuntimeService` exposes the enabled runtime configuration to same-machine applications over one fixed `AF_UNIX/SOCK_STREAM` socket while the serving process is replaced underneath them. Construct it with the database path, the local node, the managed `members`, a caller-owned `socket_path` and an optional `send_buffer` (4096–65536, requested as each client's `SO_SNDBUF`), and start/stop it as a context manager:
+
+```python
+from runtime_service import RuntimeService
+
+with RuntimeService(db_path, 'standby', members=('primary', 'standby'),
+                    socket_path='/run/myapp/runtime.sock') as service:
+    ...   # accept loop runs in background worker subprocesses
+```
+
+Startup spawns a worker subprocess that opens one pinned `open_runtime()` view of the currently enabled revision. With no configuration ever enabled it raises `ReplicationRejected('runtime_service_unready')` and removes the socket it tried to create. The socket path must be free at startup: an existing path is left untouched and an `OSError` is raised. The same listening socket lives for the whole service context, so clients reconnect to the identical address across takeovers and never discover a new path. On exit the service closes every client, terminates and reaps every worker it started, and removes only the socket file it created.
+
+### Wire protocol
+
+Clients use `AF_UNIX/SOCK_STREAM`. The first packet is a four-byte big-endian length followed by a UTF-8 JSON document, `{"revision":[tick,node]}` (the revision is informational; the worker always answers with the revision it pinned). Every later request is two big-endian unsigned length bytes followed by 1–128 UTF-8 bytes holding an application read name; requests may be split across writes or pipelined. Each complete request gets one reply framed as a four-byte length plus UTF-8 JSON: `{"revision":[tick,node],"body":...}`, where a live value is a standard Base64 string, a zero-byte body is an empty string and a name absent from that revision is `null`. The first packet, every reply and every error packet share the four-byte framing. A request length outside 1–128 or invalid UTF-8 produces `{"error":"bad_request"}` and ends the session, after the replies for all earlier complete requests have been delivered in order.
+
+A client may shut down its write side and then read every queued reply up to EOF; a request left as a partial fragment at sender EOF is discarded. At most four concurrent sessions are admitted across the active and draining workers; when full, a connection receives only `{"error":"busy"}` and is closed. A client that stalls while reading applies backpressure on its own socket without blocking other sessions, capacity rejects or a takeover, because each worker is a separate process and the parent's selector never blocks on one client.
+
+### Takeover and draining
+
+Each worker fixes one revision when it becomes ready and serves that revision for its whole lifetime; a session is routed to one worker at admission and stays pinned to it even after a takeover. `service.reload(*, before_promote=None)` starts a candidate worker. After the candidate confirms it can read its pinned revision but before it accepts any client, `before_promote(pid, revision)` is invoked once; the old worker keeps accepting sessions while it runs, so the callback's duration is not charged against the five-second readiness deadline. At a single hand-off point the service then confirms the candidate is still alive and that its pinned revision equals the revision enabled in the database at that moment, and only then switches routing. Failures are reported through `ReplicationRejected.reason`:
+
+- `runtime_worker_failed` — the candidate exited or never became ready within five seconds; the candidate is reaped and the current service keeps serving;
+- `runtime_service_changed` — the candidate is alive but the enabled revision changed during the callback; an enable committed after the hand-off waits for the next `reload`, the service never follows the database automatically;
+- `runtime_service_draining` — an older worker still holds sessions, so a third process is refused and no new worker is started.
+
+An exception raised by the callback propagates unchanged and likewise discards only the candidate. A successful `reload` returns the new worker's revision, even when the same revision was restarted. The previous worker then only finishes the sessions it already owned; when its last session ends it exits and is reaped automatically. `service.wait_drained(timeout)` returns `True` once that worker is gone (or when there is none) and `False` if the timeout expires first. An unexpected worker death may end the sessions it owned; those connections are not transparently retried.
+
+```python
+import json, socket
+
+def connect(socket_path):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(socket_path)
+    hello = json.dumps({'revision': [tick, node]}).encode()
+    sock.sendall(len(hello).to_bytes(4, 'big') + hello)
+    return sock
+
+def read_name(sock, name):
+    raw = name.encode()
+    sock.sendall(len(raw).to_bytes(2, 'big') + raw)
+    header = b''
+    while len(header) < 4:
+        header += sock.recv(4 - len(header))
+    length = int.from_bytes(header, 'big')
+    payload = b''
+    while len(payload) < length:
+        payload += sock.recv(length - len(payload))
+    return json.loads(payload.decode())
+
+with RuntimeService(db_path, 'standby', members=MEMBERS,
+                    socket_path=socket_path) as service:
+    client = connect(socket_path)
+    print(read_name(client, 'renderer'))     # revision A body
+
+    # Operations publishes revision B through an independent Replica, fills
+    # its bodies and activates it, then asks the service to take over.
+    revision_b = service.reload()
+
+    # Sessions opened before the reload keep reading A until they close; new
+    # sessions read B over the same socket path.
+    client.shutdown(socket.SHUT_WR)           # finish, then drain replies/EOF
+    client.close()
+    service.wait_drained(10)                  # old worker exits once idle
+```
+
+While old sessions are still open, a further `reload` returns `runtime_service_draining`; the operator should let existing clients finish (or close them), call `wait_drained`, and only then promote the next revision. Reopening the database with a fresh `Replica` after the service stops still reads the last enabled revision and its bodies directly. The end-to-end takeover, backpressure, half-close, capacity and draining behavior, including a candidate killed or invalidated at the hand-off point, is covered by `test_runtime_service.py`.
+
 ## Resumable recovery-point archives
 
 A managed replica can archive one committed view of its ordinary keys into a separately mounted local directory and later restore a few mistaken keys from it without rolling back the whole database, any release, or the enabled runtime configuration.
